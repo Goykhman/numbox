@@ -57,12 +57,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - numbox fingerprints a NumPy dtype object, such as the `DT` of `np.zeros(n, dtype=DT)`, by its layout. Before, a
   function that read a dtype object as a global, a closure value or a default had no fingerprint. A struct method or a
   `compile_kernel` formula that reads one is now cached. Before, it compiled in every process.
-- A `@proxy` or `cres` function can get a new alias after the upgrade if its body reads an `@intrinsic` of the user's or
-  a dtype object, directly or through a function or data that it reads. It can also get one if its body has no
-  fingerprint and has a default value without one, such as a numba type, or defines a nested function, a lambda or a
-  generator expression (on Python 3.10 and 3.11 also a list, set or dict comprehension). A cached caller of such a
-  function then compiles again once, and numbox emits a `StaleProxyCacheWarning` for each cache entry that it discards.
-  The aliases of numbox's own bindings do not change.
+- Every `@proxy` and `cres` function, including numbox's own bindings, gets a new alias after the upgrade, because the
+  fingerprint now holds the names of a function's parameters. A cached caller of such a function then compiles again
+  once, and numbox emits a `StaleProxyCacheWarning` for each cache entry that it discards. The generated code of struct
+  methods, `compile_kernel` formulas, derives and SQLite registrations, whose names numbox computes from fingerprints,
+  compiles again once for the same reason.
 
 ### Fixed
 
@@ -85,9 +84,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The code of a SQLite registration compiles again after a change from the two entries above if the changed value is
   reached by a callback for which `digest` computes a full fingerprint. `digest` computes a weaker fingerprint for a
   callback that reads a value without a fingerprint. A callback that reads its arguments in the usual way, with
-  `_cast_int_to_void_p` as a global, is such a callback. The weaker fingerprint covers none of these changes, as before.
-  A registration therefore still loads its cached code after a change that only such callbacks reach. The utils page
-  describes this in the section "If a SQLite function keeps returning old results". ([#54])
+  `_cast_int_to_void_p` as a global, is such a callback. The weaker fingerprint covers such a change only for some of
+  the jitted functions that a callback reads, so a registration can still load its cached code after a change that only
+  such callbacks reach. The utils page describes this in the section "If a SQLite function keeps returning old results".
+  ([#54])
 - Two cached `@proxy` functions that one factory function makes each run their own body when called from Python or
   passed to a jitted function as an argument. Before, the second function loaded the cache entry of the first
   function's generated wrapper, and such a call of the second function ran the first function's body, without a
@@ -119,6 +119,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   and one with `lambda: a.y`, therefore get two anchors, and so do two `@proxy` bodies two aliases. Before, the two
   callbacks got one anchor, and the second registration ran the code compiled for the first. The two bodies got one
   alias, and a caller of the first ran the code compiled for the second.
+- On Python 3.10 a function's fingerprint changes when a function nested in it reads another of its parameters, as a
+  codegen that reads `b.literal_value` in place of `a.literal_value` does. It also changes when the parameters that
+  nested code reads are swapped, as in `def pick(a, b)` and `def pick(b, a)` with the same body. In both cases the two
+  versions have the same bytecode on 3.10, and the fingerprint now holds the position of the argument that fills each
+  parameter that nested code reads. Before, a SQLite registration whose callback calls such an `@intrinsic` of the
+  user's kept its anchor after the codegen edit, one whose callback calls such a jitted function kept it after the swap,
+  and each ran the code compiled before the edit.
+- The fingerprint of a function holds the names of its parameters and the number of positional-only ones.
+  `def pick(a, b): return a - b` and `def pick(b, a): return b - a` have the same bytecode, but a call by keyword, such
+  as `pick(a=2, b=3)`, returns -1 from the first and 1 from the second. Adding `/`, as in `def pick(a, b, /)`, makes the
+  same call raise a `TypeError`. Before, such an edit kept the fingerprint, and a SQLite registration whose callback
+  calls the jitted function by keyword ran the code compiled before the edit.
+- A struct method, a `compile_kernel` formula or a derive that calls a jitted function declared with `locals`, as in
+  `@njit(locals={"x": int8})`, compiles again when a variable of that function is renamed. numba matches a `locals`
+  entry to a variable by name, so the renamed variable loses its declared type. Before, the fingerprint stayed the same,
+  and the code compiled while the variable still had its declared type was loaded. The digest of a SQLite registration
+  holds the names of such a function's variables in some cases only.
 - A table-valued function whose body reads its output dtype as a global, as in `np.zeros(n, dtype=DT)`, now gets a full
   fingerprint if it reads nothing else without one. Its code then compiles again after a change to a module attribute
   that holds data and that the body reads, such as `config.SCALE`. Before, `digest` computed the weaker fingerprint for

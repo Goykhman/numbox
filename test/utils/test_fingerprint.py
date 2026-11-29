@@ -1124,6 +1124,139 @@ def test_the_best_effort_text_of_nested_code_holds_its_argument_counts_flags_and
     assert literals[0] != literals[1]
 
 
+def test_two_nested_functions_that_read_different_parameters_of_their_enclosing_function_have_two_fingerprints():
+    # The two lambdas below have the same bytecode, and so do the two codegens. The functions that define them have the
+    # same bytecode on Python 3.10 as well, because 3.10 fills a cell from the argument of the same name. They differ
+    # there only in which argument fills the cell. The defining functions have different bytecode on Python 3.11 and
+    # later, so on those versions the test passes without that part of the text. The codegens read float64, which has no
+    # fingerprint, so the test compares the weaker fingerprints of the two readers.
+    lambdas = [_make(f"""
+        def f(a, b):
+            return (lambda: {name})()
+    """) for name in ("a", "b")]
+    assert _fingerprint_function(lambdas[0], set()) != _fingerprint_function(lambdas[1], set())
+    defns = [_make(f"""
+        def f(typingctx, a, b):
+            def codegen(context, builder, sig, args):
+                return context.get_constant(float64, {name}.literal_value)
+            return float64(float64, float64), codegen
+    """, float64=float64) for name in ("a", "b")]
+    readers = [_make("""
+        def f(x):
+            return op(x, x)
+    """, op=intrinsic(prefer_literal=True)(defn)) for defn in defns]
+    assert _fingerprint_function_best_effort(readers[0]) != _fingerprint_function_best_effort(readers[1])
+
+
+def test_two_functions_whose_nested_code_reads_swapped_parameters_have_two_fingerprints():
+    # Python 3.10 fills a cell variable from the argument of the same name when a call starts, so the two functions
+    # below have the same bytecode there, and their lambdas read the same names. f(2, 3) returns -1 for the first
+    # function and 1 for the second. The fingerprint distinguishes them by the names of the parameters and by the
+    # argument that fills each cell.
+    funcs = [_make(f"""
+        def f({params}):
+            return (lambda: a - b)()
+    """) for params in ("a, b", "b, a")]
+    assert (funcs[0](2, 3), funcs[1](2, 3)) == (-1, 1)
+    assert _fingerprint_function(funcs[0], set()) != _fingerprint_function(funcs[1], set())
+    assert _fingerprint_function_best_effort(funcs[0]) != _fingerprint_function_best_effort(funcs[1])
+
+
+def test_two_functions_whose_parameters_are_renamed_have_two_fingerprints():
+    # Each pair below has the same bytecode on every Python version, and a call by keyword binds its two functions
+    # differently. The names of the parameters, or the number of positional-only ones, are the only part of the text
+    # that distinguishes the two functions of a pair.
+    pairs = [
+        ("def f(a, b):\n    return a - b\n", "def f(b, a):\n    return b - a\n", lambda g: g(a=2, b=3)),
+        ("def f(*, a, b):\n    return a - b\n", "def f(*, b, a):\n    return b - a\n", lambda g: g(a=2, b=3)),
+        ("def f(a, *b):\n    return a\n", "def f(b, *a):\n    return b\n", lambda g: g(a=1)),
+        ("def f(a, **b):\n    return a\n", "def f(b, **a):\n    return b\n", lambda g: g(1, a=2)),
+        ("def f(a, b):\n    return a - b\n", "def f(a, b, /):\n    return a - b\n", lambda g: g(a=2, b=3)),
+    ]
+    for one, other, call in pairs:
+        funcs = [_make(one), _make(other)]
+        outcomes = []
+        for func in funcs:
+            try:
+                outcomes.append(call(func))
+            except TypeError:
+                outcomes.append("TypeError")
+        assert outcomes[0] != outcomes[1], (one, other)
+        assert funcs[0].__code__.co_code == funcs[1].__code__.co_code, (one, other)
+        assert _fingerprint_function(funcs[0], set()) != _fingerprint_function(funcs[1], set()), (one, other)
+        assert _fingerprint_function_best_effort(funcs[0]) != _fingerprint_function_best_effort(funcs[1]), (one, other)
+
+
+def test_a_renamed_variable_of_a_dispatcher_declared_with_locals_changes_the_fingerprint():
+    # numba gives the type of a locals entry to the variable of that name. After a rename to y_, y_ has no declared
+    # type, and numba types it as int64. A caller compiled before the rename therefore computes with int8, and one
+    # compiled after it computes with int64. The helpers of each pair have the same bytecode and the same locals. The
+    # names of their variables are the only part of the text that distinguishes the two callers. A lambda reads the
+    # variable in the second pair, so there the variable is a cell variable.
+    for src in ("""
+        def f(v):
+            {name} = v
+            return {name}
+    """, """
+        def f(v):
+            {name} = v
+            return (lambda: {name})()
+    """):
+        helpers = [njit(locals={"x": numba.int8})(_make(src.format(name=name))) for name in ("x", "y_")]
+        assert helpers[0].py_func.__code__.co_code == helpers[1].py_func.__code__.co_code
+        callers = [_make("""
+            def f(v):
+                return helper(v)
+        """, helper=helper) for helper in helpers]
+        texts = [_fingerprint_function(caller, set(), fold_named=True) for caller in callers]
+        assert texts[0] != texts[1]
+        assert _fingerprint_function_best_effort(callers[0]) != _fingerprint_function_best_effort(callers[1])
+
+
+def test_the_text_of_a_dispatcher_declared_with_locals_is_the_same_before_and_after_it_compiles():
+    # numba's SSA pass adds names such as acc.1 to the helper's own locals when it compiles the loop below. The text
+    # omits those names, so the alias or the anchor that a caller gets does not depend on whether the helper ran earlier
+    # in the process.
+    helper = njit(locals={"acc": float64})(_make("""
+        def f(n):
+            acc = 0.0
+            for i in range(n):
+                acc += i
+            return acc
+    """))
+    reader = _make("""
+        def f(x):
+            return helper(x)
+    """, helper=helper)
+    before = (_fingerprint_function(reader, set(), fold_named=True), _fingerprint_function_best_effort(reader))
+    assert helper(3) == 3.0
+    assert set(helper.locals) != {"acc"}
+    assert (_fingerprint_function(reader, set(), fold_named=True), _fingerprint_function_best_effort(reader)) == before
+
+
+def test_a_dispatcher_with_a_declared_type_without_a_text_keeps_its_text_in_the_weaker_fingerprint():
+    # A jitclass instance type has no text that is the same in every process, so the declared types of the helpers below
+    # have none either. The weaker fingerprint then folds each helper by its Python function and its options, and the
+    # two helpers, which multiply by 2.0 and by 3.0, still produce two distinct texts.
+    from numba.experimental import jitclass
+
+    @jitclass([("v", float64)])
+    class Box:
+        def __init__(self, v):
+            self.v = v
+
+    helpers = [njit(locals={"b": Box.class_type.instance_type})(_make(f"""
+        def f(v):
+            return v * {k}
+    """)) for k in ("2.0", "3.0")]
+    readers = [_make("""
+        def f(x):
+            return helper(x)
+    """, helper=helper) for helper in helpers]
+    texts = [_fingerprint_function_best_effort(reader) for reader in readers]
+    assert "<opaque:" not in texts[0] and texts[0] != texts[1]
+
+
 def test_a_reference_in_the_best_effort_text_names_the_intrinsic_that_it_stands_for():
     # a(x) + b(x) + c(x) computes 7 x with c = a and 8 x with c = b. The third intrinsic is a reference in both, and its
     # number is the only part of the text that tells the two apart.
@@ -1370,7 +1503,8 @@ def test_the_text_of_a_dispatcher_holds_its_locals_and_its_declared_signatures()
         texts.append(_fingerprint_function(f, set(), fold_named=True))
     assert texts[0] != texts[1] and ";locals=[t:" in texts[0]
 
-    # The text that @proxy and cres hash into an alias holds none of them, so no alias changes.
+    # The text that @proxy and cres hash into the alias of a body with a full fingerprint holds none of them, so no
+    # such alias changes.
     for group in (with_locals, declared, loops):
         assert len({_canon_value(value, set()) for value in group}) == 1
 

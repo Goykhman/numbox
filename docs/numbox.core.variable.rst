@@ -352,10 +352,11 @@ The digest holds:
 - the ``NUMBA_*`` settings that change the code numba emits, listed in :data:`~numbox.core.cache_key.KEYED_SETTINGS`;
 - the declared types, described in `Declaring the types`_.
 
-If neither numba's key nor the kernel's name changes, numba loads the kernel from the cache. A new comment or a renamed
-local variable keeps the name. A new or edited docstring changes it, because Python keeps a function's docstring among
-its constants. numbox's version is in numba's key but not in the digest, so the first run after an upgrade from one
-numbox release to another compiles each kernel once more under its old name
+If neither numba's key nor the kernel's name changes, numba loads the kernel from the cache. A new comment keeps the
+name. The same holds for a renamed local variable that is not a parameter and that no nested function reads, in a
+formula that is not declared with numba's ``locals``. A new or edited docstring changes it, because Python keeps a
+function's docstring among its constants. numbox's version is in numba's key but not in the digest, so the first run
+after an upgrade from one numbox release to another compiles each kernel once more under its old name
 (:ref:`after you upgrade numbox <cache_key_after_upgrade>`).
 
 Some edits do not change the digest. After one of them, the cached kernel returns the result from before the edit:

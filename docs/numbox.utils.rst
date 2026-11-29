@@ -520,8 +520,9 @@ is a text that describes a function. numbox hashes it into the name of the gener
 new code, which is compiled again. The fingerprint of a function is built from:
 
 - its module and qualified name;
-- its bytecode, its literals and the names it uses, and the same for each function or comprehension defined
-  inside it;
+- its bytecode, its literals, the names it uses, the names of its parameters and how many of them are positional-only,
+  and the same for each function or comprehension defined inside it;
+- the position of each of its parameters that a function defined inside it reads;
 - its default values and the values in its closure;
 - the value of each global that it reads by name;
 - the value of each module attribute that it reads, such as ``cfg.SCALE``, when the value is a number, a string,
@@ -546,9 +547,10 @@ new code, which is compiled again. The fingerprint of a function is built from:
   nothing. The fingerprints that have the item above have this one;
 - the same for each attribute that it reads through a module among its default arguments, as in
   ``def f(x, m=helpers)``, in the fingerprints that have the two items above;
-- for each function or dispatcher among these values, that function's own fingerprint, and the options that a
-  dispatcher compiles under. The fingerprint of a struct method, a formula, a derive and a ``digest`` also holds the
-  ``locals`` of a dispatcher and the signatures that it was declared with.
+- for each function or dispatcher among these values, that function's own fingerprint, and the options that a dispatcher
+  compiles under. The fingerprint of a struct method, a formula and a derive also holds the ``locals`` of a dispatcher,
+  the names of the dispatcher's variables when it has ``locals``, and the signatures that it was declared with. The
+  fingerprint that ``digest`` computes for a callback holds them in some cases only.
 
 The fingerprint leaves out a class of your own, such as a jitclass, that the function reads as a module attribute. A
 struct method, a formula or a derive that reads an ``@intrinsic`` of your own that way has no fingerprint, as the next
@@ -558,10 +560,11 @@ numbox reads these values when it computes the fingerprint. A program that rebin
 process, before numba compiles the code, caches code that the fingerprint does not describe.
 
 An edit to any of these changes the fingerprint. Such edits include those that leave numba's own key unchanged: a new
-literal or default value, a renamed attribute or global, and a new value of a global. Renaming a local variable or
-moving the function to another line does not change the fingerprint. Most other edits change it, even an edit to the
-docstring, which changes nothing that the function computes. The following example uses ``digest`` to show the effect of
-two edits on the fingerprint:
+literal or default value, a renamed attribute or global, and a new value of a global. Renaming a local variable does not
+change the fingerprint if the variable is not a parameter, no nested function reads it, and the function is not declared
+with numba's ``locals``. Moving the function to another line does not change it either. Most other edits change it, even
+an edit to the docstring, which changes nothing that the function computes. The following example uses ``digest`` to
+show the effect of two edits on the fingerprint:
 
 .. code-block:: python
 
@@ -654,10 +657,11 @@ old code. A struct method, a formula or a derive that does so compiles without a
 cached, and ``digest`` computes for the callback the fingerprint that the alias of a ``@proxy`` function has. That
 fingerprint holds the data that the callback reads as module attributes, such as ``config.SCALE``, and each dispatcher
 among them that has a fingerprint. It leaves out every other function, class and type that the callback reads as a
-module attribute, and the helper is one of them. A change to such a function, class or type leaves the anchor's name
-unchanged. An ``@intrinsic`` of your own that the callback calls through a module is the exception: ``digest`` leaves
-only the intrinsic out and keeps the rest of the callback's full fingerprint. An edit to the intrinsic then leaves the
-anchor's name unchanged.
+module attribute, and the helper is one of them. It also leaves out the declared types of every dispatcher, the
+callback's own included. A change to such a function, class or type leaves the anchor's name unchanged. An
+``@intrinsic`` of your own that the callback calls through a module is the exception: ``digest`` leaves only the
+intrinsic out and keeps the rest of the callback's full fingerprint. An edit to the intrinsic then leaves the anchor's
+name unchanged.
 
 For a SQLite callback, the weaker fingerprint is the common case. A step callback receives the number of SQL arguments
 as ``argc`` and the address of SQLite's array of pointers to the argument values as ``argv_pp``, as the docstring of

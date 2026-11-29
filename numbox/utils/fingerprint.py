@@ -127,12 +127,16 @@ _ABSENT_ALIASES: set[str] = set()
 _FOLD_NAMED_FOR_DIGEST = "digest"
 
 
-def _parameter_names(func: FunctionType) -> str:
-    """Return the names of the parameters of ``func`` in their order, as a text."""
-    code = func.__code__
+def _parameters(code: CodeType) -> tuple[str, ...]:
+    """Return the names of the parameters of the code ``code`` in their order."""
     count = (code.co_argcount + code.co_kwonlyargcount + bool(code.co_flags & CO_VARARGS)
              + bool(code.co_flags & CO_VARKEYWORDS))
-    return "[" + ",".join(code.co_varnames[:count]) + "]"
+    return code.co_varnames[:count]
+
+
+def _parameter_names(func: FunctionType) -> str:
+    """Return the names of the parameters of ``func`` in their order, as a text."""
+    return "[" + ",".join(_parameters(func.__code__)) + "]"
 
 
 def _defined_in_supplied_package(func: FunctionType) -> bool:
@@ -419,12 +423,14 @@ def _declared_types_text(value: Any) -> str:
     """Return the text for the types that a dispatcher or a ``@vectorize`` function was declared with, or ``""``.
 
     numba compiles a call of a dispatcher from the dispatcher's Python function, its options and the types of the
-    arguments. Two declarations add types of their own, and both change the code of a caller without changing the
-    Python function. The ``locals`` option gives a type to a local variable, and the text holds the type of each
-    entry. A dispatcher that was declared with signatures compiles only those, and numba converts the arguments of a
-    call to the types of the signature that fits best, so the text holds the signatures of such a dispatcher. A
-    ``@vectorize`` function that was declared with signatures has only those loops, and the text holds NumPy's type
-    string of each loop, such as ``d->f``.
+    arguments. Two declarations add types of their own, and both change the code of a caller without changing the Python
+    function. The ``locals`` option gives a type to a local variable, and the text holds the type of each entry. numba
+    matches an entry to a variable by name, so renaming the variable drops its declared type without a change to the
+    bytecode. The text therefore also holds the names of the function's variables when it has ``locals``. A dispatcher
+    that was declared with signatures compiles only those, and numba converts the arguments of a call to the types of
+    the signature that fits best, so the text holds the signatures of such a dispatcher. A ``@vectorize`` function that
+    was declared with signatures has only those loops, and the text holds NumPy's type string of each loop, such as
+    ``d->f``.
 
     A dispatcher or a ``@vectorize`` function that still compiles on demand has the signatures of the calls made so
     far. They differ from process to process, and a call always compiles for its own argument types, so the text
@@ -438,12 +444,37 @@ def _declared_types_text(value: Any) -> str:
     text = ""
     local_types = getattr(value, "locals", None) or {}
     if local_types:
-        entries = (f"{name}:{_type_identity(_process_stable(local_types[name]))[0]}" for name in sorted(local_types))
-        text += ";locals=[" + ",".join(entries) + "]"
+        # numba's SSA pass adds a name to the dispatcher's own locals for each variable that it renames when it compiles
+        # the function: the variable's name, a dot and a number. The text omits those names, as the cache key does in
+        # cache_key.py, so the text is the same before and after a compile.
+        given = [name for name in sorted(local_types) if name.rpartition(".")[0] not in local_types]
+        entries = (f"{name}:{_type_identity(_process_stable(local_types[name]))[0]}" for name in given)
+        code = value.py_func.__code__
+        text += ";locals=[" + ",".join(entries) + "];variables=[" + ",".join(code.co_varnames + code.co_cellvars) + "]"
     if not getattr(value, "_can_compile", True):
         signatures = (_signature_identity(_process_stable(sig))[0] for sig in value.nopython_signatures)
         text += ";signatures=[" + ",".join(signatures) + "]"
     return text
+
+
+def _declared_types_best_effort(value: Any) -> str:
+    """Return the text of the types that a dispatcher or a ``@vectorize`` function was declared with, for the weaker
+    fingerprint, or ``""``.
+
+    numba compiles a call of such a function with those types, so the weaker fingerprint holds them, as the full
+    fingerprint that ``digest`` computes with ``_FOLD_NAMED_FOR_DIGEST`` does. The alias of a ``@proxy`` function
+    already identifies its options, so the text is empty for such a function. A declared type that ``_process_stable``
+    rejects also makes the text empty, and the function then keeps the text of its Python function and its options.
+    """
+    if not isinstance(value, (Dispatcher, DUFunc)):
+        return ""
+    proxy_alias = getattr(value, "_numbox_proxy_alias", None)
+    if proxy_alias is not None and proxy_alias not in _ABSENT_ALIASES:
+        return ""
+    try:
+        return _declared_types_text(value)
+    except _Unfingerprintable:
+        return ""
 
 
 def _ctypes_func_key(value: Any) -> str:
@@ -492,6 +523,23 @@ def _ctypes_call_shape(value: Any) -> str:
     return f"{restype}({args});flags={getattr(type(value), '_flags_', None)}"
 
 
+def _parameters_text(code: CodeType) -> str:
+    """Return the text of the parameters of the code ``code``: their names, the positional-only count and each cell.
+
+    The names and the number of positional-only parameters determine how a call by keyword binds the arguments.
+    ``def pick(a, b): return a - b`` and ``def pick(b, a): return b - a`` have the same bytecode, and ``pick(a=2, b=3)``
+    returns -1 with the first and 1 with the second. A parameter that nested code reads is a cell variable. Python 3.10
+    fills such a cell from the argument of the same name when a call starts, so the bytecode does not show which
+    argument fills each cell. Two codegen functions that read ``a`` and ``b`` of an intrinsic's definition therefore
+    have the same bytecode on 3.10, and so do the two definitions. The text maps each such cell, by its index in
+    ``co_cellvars``, to the position of its argument. A local variable that is not a parameter is not named in the text.
+    """
+    names = _parameters(code)
+    cells = code.co_cellvars
+    filled = ",".join(f"{cells.index(name)}:{position}" for position, name in enumerate(names) if name in cells)
+    return f"params={','.join(names)};posonly={code.co_posonlyargcount};cells={filled};"
+
+
 def _fingerprint_codeobj(code: CodeType, seen: set[int]) -> str:
     # co_consts holds the docstring as well, so an edit to the docstring alone changes the fingerprint.
     consts = ",".join(
@@ -500,7 +548,8 @@ def _fingerprint_codeobj(code: CodeType, seen: set[int]) -> str:
     )
     return (
         f"code({code.co_code.hex()};flags={code.co_flags};argc={code.co_argcount};"
-        f"kwonly={code.co_kwonlyargcount};names={','.join(code.co_names)};consts=[{consts}])"
+        f"kwonly={code.co_kwonlyargcount};names={','.join(code.co_names)};{_parameters_text(code)}"
+        f"consts=[{consts}])"
     )
 
 
@@ -866,7 +915,7 @@ def _fingerprint_function_best_effort(func: FunctionType, opaque: Optional[list]
         if _is_user_intrinsic(value):
             return _canon_user_intrinsic(value)
         try:
-            return _canon_value(value, seen)
+            return _canon_value(value, seen) + _declared_types_best_effort(value)
         except (_Unfingerprintable, RecursionError):
             if opaque is not None:
                 opaque.append(value)
@@ -881,7 +930,8 @@ def _fingerprint_function_best_effort(func: FunctionType, opaque: Optional[list]
             inner = ",".join(_canon_const(c) for c in const.co_consts)
             return (
                 f"code({const.co_code.hex()};flags={const.co_flags};argc={const.co_argcount};"
-                f"kwonly={const.co_kwonlyargcount};names={','.join(const.co_names)};consts=[{inner}])"
+                f"kwonly={const.co_kwonlyargcount};names={','.join(const.co_names)};{_parameters_text(const)}"
+                f"consts=[{inner}])"
             )
         return _canon(const)
 
