@@ -93,11 +93,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   function's generated wrapper, and such a call of the second function ran the first function's body, without a
   warning. A jitted function that called the second function by name ran the right body. numbox now compiles the
   wrapper of a `@proxy` function that is defined inside another function in every process, and caches only its body.
+  ([#55])
 - Two cached `@proxy` functions of one name at module level, such as a function that a module defines twice, each run
   their own body when passed to a jitted function as a first-class function value. Before, a process that loaded one
   function's wrapper from the cache and compiled the other's could give both one symbol name, and the call of the first
   could run the second one's body. numbox now compiles the later function's wrapper in every process, as the proxy page
-  describes.
+  describes. ([#55])
 - Two SQLite aggregate, window or table-valued functions of one name that a process registers on two connections each
   run their own callbacks when a factory makes the callbacks over two `@intrinsic` functions of the user's that differ
   in a value with a fingerprint, such as a number. This holds for a callback that reads its arguments with
@@ -1447,3 +1448,4 @@ No user-facing changes. The release removes a demonstration block that ran only 
 [#51]: https://github.com/Goykhman/numbox/pull/51
 [#53]: https://github.com/Goykhman/numbox/pull/53
 [#54]: https://github.com/Goykhman/numbox/pull/54
+[#55]: https://github.com/Goykhman/numbox/pull/55
