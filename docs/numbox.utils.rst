@@ -309,6 +309,10 @@ either as a constant, and numba compiles that caller again with the same warning
 :ref:`If two functions share an alias <proxy_shared_alias>`. If such a function is passed as an argument instead, in the
 way that ``apply`` takes it in the example above, the caller's cache entry loads in every process.
 
+If the global that ``twice`` reads holds another ``cres`` function in a later run, numbox discards the cache entry of
+``twice``, and numba compiles ``twice`` again. The proxy page describes the record that numbox keeps for this under
+:ref:`If a global holds another function in a later run <proxy_rebound_global>`.
+
 A cache entry that numbox 0.7.9 or earlier wrote for a caller such as ``twice`` holds a copy of the body and names no
 alias, so the check does not cover it. Delete such an entry once after the upgrade, as the proxy page explains under
 :ref:`holding the function as a module-level constant <proxy_module_level_constant>`.

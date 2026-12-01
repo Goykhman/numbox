@@ -769,6 +769,86 @@ def _fingerprint_module_attrs(referenced: set[str], namespace: dict, seen: set[i
     return f";module_attrs=[{';'.join(sorted(attrs))}]" if attrs else ""
 
 
+def _reachable_aliases(func: FunctionType) -> tuple[str, ...]:
+    """Return the sorted aliases of the numbox functions that code compiled from ``func`` can call by name.
+
+    A jitted caller calls a ``@proxy`` function through the function's alias. It calls a ``cres`` value or an
+    ``.as_func`` that it reads as a constant through the name of the value's numba entry point. numba compiles the
+    value of a global into the caller and does not record it in the key of the caller's cache entry.
+    ``numbox.core.proxy.proxy`` saves the result of this function beside the entry and compares it at each load.
+
+    The walk starts at ``func`` and follows what numba treats as a constant. Those are the globals that the code
+    loads, the closure variables and the default arguments. Among those values, the walk follows the elements of a
+    tuple, list, set or dict and the attributes of a module that the code names. The walk enters the Python function
+    of each dispatcher, each ``@vectorize`` function and each plain function that it reaches, because numba links
+    their code into the caller. It does not enter a function of NumPy, numba, numbox or the standard library. It does
+    not enter the body behind an alias either, because the caller does not hold that body.
+
+    The walk matches the names in ``co_names``, as ``_fingerprint_module_attrs`` does, and does not check which
+    attributes the code reads. The result can therefore hold an alias that the compiled code never calls. If such
+    an alias changes, numbox discards an entry that was still right, and numba compiles the caller once more.
+    """
+    found: set[str] = set()
+    # The functions that the walk has entered, by id, and the modules, each by its id and the id of the set of names
+    # that it was searched for. A module is searched once for each function that reaches it.
+    entered: set[int | tuple[int, int]] = set()
+
+    def visit(value: Any, referenced: set[str]) -> None:
+        if isinstance(value, CompileResultWAP):
+            alias = getattr(value, "_numbox_jit_alias", None)
+            if alias is not None:
+                found.add(alias)
+        elif isinstance(value, Dispatcher):
+            alias = getattr(value, "_numbox_proxy_alias", None)
+            if alias is not None:
+                found.add(alias)
+            else:
+                enter(value.py_func)
+        elif isinstance(value, DUFunc):
+            enter(getattr(value, "__wrapped__", None))
+        elif isinstance(value, FunctionType):
+            enter(value)
+        elif isinstance(value, (tuple, list, set, frozenset)):
+            for element in value:
+                visit(element, referenced)
+        elif isinstance(value, dict):
+            for element in value.values():
+                visit(element, referenced)
+        elif isinstance(value, ModuleType):
+            if (id(value), id(referenced)) in entered:
+                return
+            entered.add((id(value), id(referenced)))
+            mod_dict = getattr(value, "__dict__", {})
+            for attr in referenced:
+                if attr in mod_dict:
+                    visit(mod_dict[attr], referenced)
+
+    def enter(function: Any) -> None:
+        if not isinstance(function, FunctionType) or id(function) in entered:
+            return
+        entered.add(id(function))
+        module = getattr(function, "__module__", None)
+        if function is not func and type(module) is str and _in_supplied_package(module):
+            return
+        code = function.__code__
+        referenced = _referenced_global_names(code)
+        for name in _loaded_global_names(code):
+            if name in function.__globals__:
+                visit(function.__globals__[name], referenced)
+        for cell in function.__closure__ or ():
+            try:
+                visit(cell.cell_contents, referenced)
+            except ValueError:
+                continue
+        for default in function.__defaults__ or ():
+            visit(default, referenced)
+        for default in (function.__kwdefaults__ or {}).values():
+            visit(default, referenced)
+
+    enter(func)
+    return tuple(sorted(found))
+
+
 def _fingerprint_function(func: FunctionType, seen: set[int], fold_named: bool | str = False) -> str:
     # A function that the walk has already entered, through recursion or a cycle, is folded by its qualified name.
     if id(func) in seen:

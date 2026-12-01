@@ -426,16 +426,39 @@ shown above, and numba compiles the caller again. Both occur in every such proce
 :class:`~numbox.core.proxy.proxy.StaleProxyCacheError` there. A caller that takes ``.as_func`` as an argument is not
 affected, and its cache entry loads in every process.
 
-numbox detects a shared alias only in a process that creates both functions. It also cannot detect that ``SCALE``
-holds a different function from the one it held in the run that cached ``twice``. That happens when ``SCALE`` is
-imported from a module that selects the function from a setting, and a later run selects another function. numba
-treats a global as a constant, and a function loaded from the cache `keeps the value from the run that compiled it
-<https://numba.readthedocs.io/en/stable/developer/caching.html#caching-limitations>`_. numba therefore loads the entry
-of ``twice`` for as long as the file that defines ``twice`` is unchanged. If the later run registers no function under
-the name that the entry refers to, numbox discards the entry, and numba compiles ``twice`` again. If the run still
-creates the old function, or creates another function that computes the same alias, numba loads the entry, and
-``twice`` calls that function and not the one that ``SCALE`` holds. After such a change, delete the cache files of
-``twice`` or pass the function as an argument.
+numbox detects a shared alias only in a process that creates both functions.
+
+.. _proxy_rebound_global:
+
+If a global holds another function in a later run
+-------------------------------------------------
+
+``SCALE`` can hold a different function from the one it held in the run that cached ``twice``. That happens when
+``SCALE`` is imported from a module that selects the function from a setting, and a later run selects another function.
+numba treats a global as a constant, and a function loaded from the cache `keeps the value from the run that compiled it
+<https://numba.readthedocs.io/en/stable/developer/caching.html#caching-limitations>`_. numba alone therefore loads the
+entry of ``twice`` for as long as the file that defines ``twice`` is unchanged. The entry refers to the first function
+by name, and a run that still creates the first function registers that name.
+
+numbox records, beside each cache entry, the numbox functions that the cached function could reach when the entry was
+written. The record covers a proxied function that the code calls, and a ``cres`` function or an ``.as_func`` that it
+holds as a constant. numbox looks for them in the globals that the code reads, in its closure variables and default
+arguments, in the tuples, lists, sets and dicts among those values, and in the attributes of the modules among them. It
+looks in the same places of each jitted function that the code calls. If a later run finds other functions there,
+numbox discards the entry, and numba compiles the caller again::
+
+    StaleProxyCacheWarning: numbox: discarding a stale numba cache entry and recompiling: pipeline.twice-9.py312 was
+    cached while its globals held other numbox functions (no longer held: numbox_pxy_scale_e653de386ea6678b_jit; held
+    now: numbox_pxy_shift_41c07be2a95d3f16_jit)
+
+The new entry replaces the old one. A program that selects the function from a setting therefore compiles its cached
+callers once after each change of the setting, and loads them from the cache while the setting stays the same. In
+strict mode, numbox raises :class:`~numbox.core.proxy.proxy.StaleProxyCacheError` instead of discarding the entry.
+
+The record has two limits. An entry that numbox 0.7.10 or earlier wrote has no record. numba loads such an entry as
+before, and its caller calls the function that the global held when the entry was written. The entry gets a record when
+numba next compiles the caller, and deleting the cache files gives every entry a record in the next run. The record
+also holds no function that the code reaches in a way that is not listed above.
 
 After an upgrade from, or a downgrade to, numbox 0.7.9 or earlier
 -----------------------------------------------------------------

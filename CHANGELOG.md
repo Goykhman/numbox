@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+
+- A cached caller kept calling the function that a global held when the caller's cache entry was written, after a later
+  run bound the global to another `@proxy` function, `cres` function or `.as_func`. numba compiles the value of a global
+  into the caller and leaves it out of the cache key, and the entry loaded in every run that still created the first
+  function. numbox now records, beside each cache entry, the numbox functions that the cached function could reach, and
+  it discards the entry with a `StaleProxyCacheWarning` when a later run finds other functions there. An entry that
+  numbox 0.7.10 or earlier wrote has no record and loads as before.
+
 ## [0.7.10] - 2026-11-29
 
 ### Added

@@ -738,14 +738,16 @@ def _write_rebound_constant_scenario(tmp_path):
     """Write a module whose constant holds one of two ``cres`` functions, a cached caller of the constant, and the probe.
 
     ``CONSTANT`` selects the functions that the process creates and the one that ``VALUE`` holds. ``one`` and ``two``
-    create both functions and bind ``VALUE`` to the first and to the second, respectively. ``two_only`` creates only
-    the second function and binds ``VALUE`` to it. The caller's own file is the same in every run, so numba's cache
-    index does not change.
+    create both ``cres`` functions and bind ``VALUE`` to the first and to the second, respectively. ``two_only``
+    creates only the second function and binds ``VALUE`` to it. ``plain`` creates both and binds ``VALUE`` to a jitted
+    function, which has no alias. The caller's own file is the same in every run, so numba's cache index does not
+    change.
     """
     (tmp_path / "rebound_ops.py").write_text(textwrap.dedent('''
-        """Two functions and a constant that holds one of them. An environment variable selects which."""
+        """Three functions and a constant that holds one of them. An environment variable selects which."""
         import os
 
+        from numba import njit
         from numba.core.types import float64
 
         from numbox.utils.highlevel import cres
@@ -759,10 +761,15 @@ def _write_rebound_constant_scenario(tmp_path):
             return x + 2.0
 
 
+        @njit(float64(float64))
+        def plus_three(x):
+            return x + 3.0
+
+
         chosen = os.environ["CONSTANT"]
         ONE = None if chosen == "two_only" else cres(float64(float64))(plus_one)
         TWO = cres(float64(float64))(plus_two)
-        VALUE = ONE if chosen == "one" else TWO
+        VALUE = ONE if chosen == "one" else plus_three if chosen == "plain" else TWO
     '''), encoding="utf-8")
     (tmp_path / "rebound_callers.py").write_text(textwrap.dedent('''
         """A cached caller that reads the constant of another module."""
@@ -797,15 +804,25 @@ def _write_rebound_constant_scenario(tmp_path):
     return probe
 
 
-def test_a_cached_caller_follows_a_rebound_constant_only_when_the_old_function_is_gone(tmp_path):
-    """A cached caller of a constant that another module rebinds is repaired only if the old function is not created.
+def _data_files(cache_dir, function):
+    """Return the data files that numba's cache holds for ``function``, a module and a function name joined by a dot.
+
+    numba numbers a function's data files in the order in which their keys were first saved. numbox saves its record
+    of an entry directly after the entry, so the file of the first entry ends in ``.1.nbc`` and the file of its record
+    in ``.2.nbc``.
+    """
+    return sorted(cache_dir.rglob(f"{function}-*.nbc"))
+
+
+def test_a_cached_caller_follows_a_rebound_constant(tmp_path):
+    """A cached caller of a constant that another module rebinds is discarded, and it then calls the new function.
 
     numba treats a global as a constant and does not record its value in the cache index, so numba alone loads the
     caller's entry in every run in which the caller's file is unchanged. The entry refers to the name of the function
-    that the constant held when the entry was written. numbox discards the entry in a process that registers no
-    function under that name. The name is registered in a process that still creates the old function. numba then loads
-    the entry, and the caller calls the old function although the constant holds the new one. The proxy page documents
-    this limitation.
+    that the constant held when the entry was written, and a process that still creates that function registers the
+    name. numbox records the functions that the caller's globals held beside the entry. numbox discards the entry with
+    a warning in a run in which the globals hold another function, and numba then compiles the caller again. The new
+    entry loads in each run in which the constant holds the same function, whether or not the run creates the other.
     """
     probe = _write_rebound_constant_scenario(tmp_path)
     env = _probe_env(tmp_path, "nbcache")
@@ -814,19 +831,272 @@ def test_a_cached_caller_follows_a_rebound_constant_only_when_the_old_function_i
     cold = _warm(probe, env)
     assert cold["RESULT_call_value"] == "1.0"
     warm = _warm(probe, env)
-    assert warm["STATS_call_value"] == "served", f"the caller of a constant did not cache: {warm['WARNINGS']}"
+    assert (warm["STATS_call_value"], warm["WARNINGS"]) == ("served", ""), f"the caller of a constant did not cache: {warm}"
+
+    env["CONSTANT"] = "two"
+    rebound = _fields(_run_probe(probe, env))
+    assert (rebound["STATS_call_value"], rebound["RESULT_call_value"]) == ("compiled", "2.0"), (
+        f"the caller kept the function that the constant no longer holds\n{rebound}"
+    )
+    assert "StaleProxyCacheWarning" in rebound["WARNINGS"] and "rebound_callers.call_value-" in rebound["WARNINGS"], (
+        f"the discard went unannounced: {rebound['WARNINGS']}"
+    )
+    again = _fields(_run_probe(probe, env))
+    assert (again["STATS_call_value"], again["RESULT_call_value"], again["WARNINGS"]) == ("served", "2.0", ""), again
+
+    env["CONSTANT"] = "two_only"
+    alone = _fields(_run_probe(probe, env))
+    assert (alone["STATS_call_value"], alone["RESULT_call_value"], alone["WARNINGS"]) == ("served", "2.0", ""), (
+        f"an entry was discarded although the constant holds the function it was compiled for\n{alone}"
+    )
+
+    env["CONSTANT"] = "one"
+    back = _fields(_run_probe(probe, env))
+    assert (back["STATS_call_value"], back["RESULT_call_value"]) == ("compiled", "1.0"), back
+    assert len(_data_files(tmp_path / "nbcache", "rebound_callers.call_value")) == 2, (
+        "the entry and its record were not overwritten in place"
+    )
+
+
+def test_a_cached_caller_follows_a_constant_that_no_longer_holds_a_numbox_function(tmp_path):
+    """A cached caller is discarded when its constant held a ``cres`` function and now holds a jitted function.
+
+    The new entry calls no numbox function. numbox replaces the record with one that names no function, so the new
+    entry loads in the next run. A run in which the constant holds the ``cres`` function again discards that entry.
+    """
+    probe = _write_rebound_constant_scenario(tmp_path)
+    env = _probe_env(tmp_path, "nbcache")
+    env["CONSTANT"] = "one"
+    _warm(probe, env)
+
+    env["CONSTANT"] = "plain"
+    rebound = _fields(_run_probe(probe, env))
+    assert (rebound["STATS_call_value"], rebound["RESULT_call_value"]) == ("compiled", "3.0"), (
+        f"the caller kept the function that the constant no longer holds\n{rebound}"
+    )
+    assert "rebound_callers.call_value-" in rebound["WARNINGS"], f"the discard went unannounced: {rebound['WARNINGS']}"
+    again = _fields(_run_probe(probe, env))
+    assert (again["STATS_call_value"], again["RESULT_call_value"], again["WARNINGS"]) == ("served", "3.0", ""), (
+        f"the record of the replaced entry discarded the new one\n{again}"
+    )
+
+    env["CONSTANT"] = "one"
+    back = _fields(_run_probe(probe, env))
+    assert (back["STATS_call_value"], back["RESULT_call_value"]) == ("compiled", "1.0"), back
+    assert "rebound_callers.call_value-" in back["WARNINGS"], f"the discard went unannounced: {back['WARNINGS']}"
+
+
+def test_held_aliases_tells_no_alias_from_no_record():
+    """``_held_aliases`` returns ``()`` for a function that reaches no alias, and ``None`` if numbox keeps no record.
+
+    numbox keeps no record for a function of its own. Its bindings therefore cost no second cache file each, and
+    numbox reads no record when numba loads one of them.
+    """
+    from numba.core.types import float64
+
+    from numbox.core.cache_key import _held_aliases
+    from numbox.utils.fingerprint import _reachable_aliases
+    from numbox.utils.highlevel import cres
+
+    def body(x):
+        return x + 1.0
+
+    value = cres(float64(float64))(body)
+
+    def caller(x):
+        return value(x)
+
+    def plain(x):
+        return x + 2.0
+
+    assert _held_aliases(plain) == ()
+    assert _held_aliases(caller) == (value._numbox_jit_alias,)
+    assert _held_aliases(_reachable_aliases) is None, "a function of numbox itself gets a record"
+    assert _held_aliases(len) is None, "a value that is not a Python function was walked"
+
+
+def test_strict_mode_raises_for_a_rebound_constant_and_keeps_the_entry(tmp_path):
+    """In strict mode, a cached caller whose constant holds another function raises, and its entry stays on disk."""
+    probe = _write_rebound_constant_scenario(tmp_path)
+    env = _probe_env(tmp_path, "nbcache")
+    env["CONSTANT"] = "one"
+    _warm(probe, env)
+
+    strict_env = dict(env, CONSTANT="two", NUMBOX_PROXY_CACHE_STRICT="1")
+    for attempt in ("first", "second"):
+        r = _run_probe(probe, strict_env)
+        assert r.returncode != 0 and "StaleProxyCacheError" in r.stderr, (
+            f"the {attempt} strict run did not raise for the rebound constant\n{_report(r)}"
+        )
+        assert "rebound_callers.call_value-" in r.stderr, f"the error does not name the entry\n{_report(r)}"
+
+    kept = _fields(_run_probe(probe, env))
+    assert (kept["STATS_call_value"], kept["RESULT_call_value"]) == ("served", "1.0"), (
+        f"strict mode did not leave the entry as it was\n{kept}"
+    )
+
+
+def test_a_record_that_belongs_to_another_entry_discards_the_entry(tmp_path):
+    """An entry whose record was written for other code is discarded, although the record names the right function.
+
+    numba saves an entry and numbox then saves the record, so a process that ends between the two saves leaves a new
+    entry beside the record of the entry before it. The test builds that state from two caches. One was written while
+    the constant held the first function, the other while it held the second. The entry's file of the second cache
+    replaces the entry's file of the first. The record of the first cache still names the first function, and a run in
+    which the constant holds the first function would accept the entry by that name alone. The entry calls the second
+    function. The record also holds a digest of the entry's code, which no longer matches.
+    """
+    probe = _write_rebound_constant_scenario(tmp_path)
+    caches = {}
+    for constant in ("one", "two"):
+        env = _probe_env(tmp_path, f"nbcache_{constant}")
+        env["CONSTANT"] = constant
+        _warm(probe, env)
+        caches[constant] = _data_files(tmp_path / f"nbcache_{constant}", "rebound_callers.call_value")
+        assert len(caches[constant]) == 2, f"expected an entry and its record: {caches[constant]}"
+    caches["one"][0].write_bytes(caches["two"][0].read_bytes())
+
+    env = _probe_env(tmp_path, "nbcache_one")
+    env["CONSTANT"] = "one"
+    mixed = _fields(_run_probe(probe, env))
+    assert (mixed["STATS_call_value"], mixed["RESULT_call_value"]) == ("compiled", "1.0"), (
+        f"an entry was loaded on the word of a record that was written for another entry\n{mixed}"
+    )
+    assert "belongs to another entry" in mixed["WARNINGS"], mixed["WARNINGS"]
+    healed = _fields(_run_probe(probe, env))
+    assert (healed["STATS_call_value"], healed["RESULT_call_value"], healed["WARNINGS"]) == ("served", "1.0", ""), healed
+
+
+def test_an_entry_without_a_record_loads_as_it_did_before(tmp_path):
+    """An entry that has no record loads under numba's rules alone, as an entry does that numbox 0.7.10 wrote.
+
+    numbox does not discard such an entry, so an upgrade does not compile every cached caller again. The caller of
+    such an entry keeps the function that the constant held when the entry was written, as the proxy page says. The
+    test removes the record's file, and numba's cache file then finds no record.
+    """
+    probe = _write_rebound_constant_scenario(tmp_path)
+    env = _probe_env(tmp_path, "nbcache")
+    env["CONSTANT"] = "one"
+    _warm(probe, env)
+    entry, record = _data_files(tmp_path / "nbcache", "rebound_callers.call_value")
+    record.unlink()
 
     env["CONSTANT"] = "two"
     kept = _fields(_run_probe(probe, env))
-    assert (kept["STATS_call_value"], kept["RESULT_call_value"]) == ("served", "1.0"), (
-        f"the documented limitation no longer holds; update the proxy page\n{kept}"
+    assert (kept["STATS_call_value"], kept["RESULT_call_value"], kept["WARNINGS"]) == ("served", "1.0", ""), (
+        f"an entry without a record no longer loads as before; update the proxy page\n{kept}"
     )
 
-    env["CONSTANT"] = "two_only"
-    repaired = _fields(_run_probe(probe, env))
-    assert repaired["RESULT_call_value"] == "2.0", f"the caller ran a function that the process never made\n{repaired}"
-    assert repaired["STATS_call_value"] == "compiled"
-    assert "rebound_callers.call_value-" in repaired["WARNINGS"], f"the discard went unannounced: {repaired['WARNINGS']}"
+
+def _write_rebound_proxy_scenario(tmp_path):
+    """Write a module whose global holds one of two proxied functions, three cached callers, and the probe.
+
+    ``CONSTANT`` selects the function that ``VALUE`` holds. Both functions are created in every run, so both aliases
+    are registered in every run. One caller is a jitted function and one is a gufunc, whose wrapper numba caches
+    through its second cache implementation. The third caller calls no numbox function.
+    """
+    (tmp_path / "rebound_bindings.py").write_text(textwrap.dedent('''
+        """Two proxied functions and a global that holds one of them. An environment variable selects which.
+
+        The decorators stand below line 8, which proxy requires.
+        """
+        import os
+
+        from numba import types
+        from numbox.core.proxy.proxy import proxy
+
+        SIG = types.float64(types.float64)
+
+
+        @proxy(SIG)
+        def plus_one(x):
+            return x + 1.0
+
+
+        @proxy(SIG)
+        def plus_two(x):
+            return x + 2.0
+
+
+        VALUE = plus_one if os.environ["CONSTANT"] == "one" else plus_two
+    '''), encoding="utf-8")
+    (tmp_path / "rebound_proxy_callers.py").write_text(textwrap.dedent('''
+        """Cached callers of the proxied function that a global of another module holds, and one cached function."""
+        from numba import guvectorize, njit
+        from numba.core.types import float64
+
+        from rebound_bindings import VALUE
+
+
+        @njit(float64(float64), cache=True)
+        def call_value(x):
+            return VALUE(x)
+
+
+        @guvectorize([(float64[:], float64[:])], "(n)->(n)", cache=True, nopython=True)
+        def gu_value(x, out):
+            for i in range(x.shape[0]):
+                out[i] = VALUE(x[i])
+
+
+        @njit(float64(float64), cache=True)
+        def plain(x):
+            return x + 3.0
+    '''), encoding="utf-8")
+    probe = tmp_path / "rebound_proxy_probe.py"
+    probe.write_text(textwrap.dedent('''
+        import warnings
+
+        import numpy as np
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            import rebound_proxy_callers
+            print("RESULT_call_value", rebound_proxy_callers.call_value(0.0), flush=True)
+            print("RESULT_gu_value", rebound_proxy_callers.gu_value(np.array([0.0]))[0], flush=True)
+            print("RESULT_plain", rebound_proxy_callers.plain(0.0), flush=True)
+
+        fn = rebound_proxy_callers.call_value
+        hits = sum(fn.stats.cache_hits.values())
+        misses = sum(fn.stats.cache_misses.values())
+        state = "served" if hits and not misses else "compiled" if misses and not hits else f"{hits}/{misses}"
+        print("STATS_call_value", state, flush=True)
+        print("WARNINGS", " | ".join(f"{w.category.__name__}: {w.message}".replace("\\n", " ") for w in caught))
+        print("DONE ok", flush=True)
+    '''), encoding="utf-8")
+    return probe
+
+
+def test_cached_callers_follow_a_global_that_holds_another_proxied_function(tmp_path):
+    """A cached function and a cached gufunc are discarded when the global they call holds another proxied function.
+
+    Both proxied functions are created in every run, so the alias that each entry refers to is registered in every
+    run, and the check of the aliases alone would load both entries. A cached function that calls no numbox function
+    gets no record.
+    """
+    probe = _write_rebound_proxy_scenario(tmp_path)
+    env = _probe_env(tmp_path, "nbcache")
+
+    env["CONSTANT"] = "one"
+    cold = _warm(probe, env)
+    assert (cold["RESULT_call_value"], cold["RESULT_gu_value"], cold["RESULT_plain"]) == ("1.0", "1.0", "3.0"), cold
+    warm = _warm(probe, env)
+    assert (warm["STATS_call_value"], warm["WARNINGS"]) == ("served", ""), f"the callers did not cache: {warm}"
+    assert len(_data_files(tmp_path / "nbcache", "rebound_proxy_callers.plain")) == 1, (
+        "numbox wrote a record for a function that calls no numbox function"
+    )
+
+    env["CONSTANT"] = "two"
+    rebound = _fields(_run_probe(probe, env))
+    assert (rebound["RESULT_call_value"], rebound["RESULT_gu_value"], rebound["RESULT_plain"]) == ("2.0", "2.0", "3.0"), (
+        f"a caller kept the function that the global no longer holds\n{rebound}"
+    )
+    assert rebound["STATS_call_value"] == "compiled", rebound
+    for caller in ("rebound_proxy_callers.call_value-", "rebound_proxy_callers.gu_value-"):
+        assert caller in rebound["WARNINGS"], f"the discard of {caller} went unannounced: {rebound['WARNINGS']}"
+    assert "rebound_proxy_callers.plain-" not in rebound["WARNINGS"], rebound["WARNINGS"]
+    again = _fields(_run_probe(probe, env))
+    assert (again["STATS_call_value"], again["RESULT_gu_value"], again["WARNINGS"]) == ("served", "2.0", ""), again
 
 
 def _rewrite(path, old, new):

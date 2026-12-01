@@ -16,6 +16,7 @@ import contextlib
 import functools
 import os
 import re
+import sys
 import threading
 import warnings
 
@@ -414,14 +415,63 @@ def _wrap_index_key(original):
     return _index_key
 
 
+# Each thread has its own stack of the caches whose load or save is running, innermost last. A load can compile a
+# callee, which loads and saves through a cache of its own, so the entries nest.
+_active = threading.local()
+
+
+@contextlib.contextmanager
+def _active_cache(cache, sig, target_context):
+    """Record, while the context is active, that ``cache`` is loading or saving the entry of ``sig``.
+
+    numba passes the cache's implementation object and its cache file only the payload and the key. The check in
+    ``numbox.core.proxy.proxy`` reads this record to learn which function the payload belongs to.
+    """
+    stack = getattr(_active, "caches", None)
+    if stack is None:
+        stack = _active.caches = []
+    stack.append((cache, sig, target_context))
+    try:
+        yield
+    finally:
+        stack.pop()
+
+
+def _held_aliases(py_func) -> tuple | None:
+    """Return the aliases of the numbox functions that ``py_func``'s compiled code can call by name, or ``None``.
+
+    numba compiles the value of a global into a function and leaves it out of the key, so
+    ``numbox.core.proxy.proxy`` records the result beside the function's cache entry. The result is ``()`` for a
+    function that reaches no alias.
+
+    The result is ``None`` if numbox keeps no record for the function. numbox keeps none for a function of its own,
+    because nothing rebinds the globals of such a function. It keeps none in a process that has not imported
+    ``numbox.utils.fingerprint``, because no alias exists in such a process. It also keeps none for a function whose
+    walk raises.
+    """
+    module = getattr(py_func, "__module__", None) or ""
+    if not isinstance(py_func, FunctionType) or module == "numbox" or module.startswith("numbox."):
+        return None
+    # numbox.utils.fingerprint imports this module, so this module cannot import it. The modules that create an alias
+    # import it, so a process that has not loaded it holds no alias, and this function then imports nothing.
+    fingerprint = sys.modules.get("numbox.utils.fingerprint")
+    if fingerprint is None:
+        return None
+    try:
+        return fingerprint._reachable_aliases(py_func)
+    except Exception:
+        return None
+
+
 def _wrap_load_overload(original):
     @functools.wraps(original)
     def load_overload(self, sig, target_context):
-        try:
-            return original(self, sig, target_context)
-        except _Unkeyable as exc:
-            _warn_uncached(self, exc)
-            return None
+        with _active_cache(self, sig, target_context):
+            try:
+                return original(self, sig, target_context)
+            except _Unkeyable as exc:
+                _warn_uncached(self, exc)
+                return None
     return load_overload
 
 
@@ -442,7 +492,8 @@ def _wrap_save_overload(original):
     @functools.wraps(original)
     def save_overload(self, sig, data):
         try:
-            original(self, sig, data)
+            with _active_cache(self, sig, None):
+                original(self, sig, data)
         except _Unkeyable as exc:
             _warn_uncached(self, exc)
         except OSError as error:

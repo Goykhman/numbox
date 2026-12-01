@@ -8,6 +8,9 @@ that this process cannot call, numbox discards the entry, and numba compiles the
 classes report what the check finds, and :class:`AliasCollisionWarning` reports two functions that computed the same
 alias. :func:`~numbox.utils.highlevel.cres` registers the numba entry point of each function that it compiles under
 a name made from such an alias, so the check also covers a cached caller that holds a ``cres`` function as a constant.
+
+numbox also records, beside each cache entry, the numbox functions that the caller's globals held when numba wrote the
+entry. It discards an entry whose caller reaches other functions now.
 """
 import hashlib
 import inspect
@@ -25,7 +28,7 @@ from numba.extending import intrinsic, overload
 from types import FunctionType as PyFunctionType
 from typing import List, Optional, Tuple
 
-from numbox.core.cache_key import _keyed, numbox_njit
+from numbox.core.cache_key import _active, _held_aliases, _keyed, numbox_njit
 from numbox.core.configurations import _PROXY_CACHE_STRICT_ENV, _strict_cache_mode
 from numbox.utils.derive_wap import DeriveWAP
 from numbox.utils.fingerprint import (
@@ -871,7 +874,8 @@ def _guarded_rebuild(orig_rebuild, libdata_of_payload):
     If the payload refers to a stale alias, the replacement warns with :class:`StaleProxyCacheWarning` and returns
     ``None``, numba's result for a cache miss. numba then compiles the function again and saves the new code over the
     entry. In strict mode, the replacement raises :class:`StaleProxyCacheError` instead, and the entry stays on disk.
-    Otherwise it returns what ``orig_rebuild`` returns.
+    The replacement does the same if :func:`_held_aliases_changed` reports that the function's globals hold other
+    numbox functions than the entry's record names. Otherwise it returns what ``orig_rebuild`` returns.
     """
     def rebuild(self, target_context, payload):
         # The check runs while the payload is still bytes, the last point before numba's execution engine receives it.
@@ -897,8 +901,121 @@ def _guarded_rebuild(orig_rebuild, libdata_of_payload):
                 stacklevel=3,
             )
             return None
+        rebound = _held_aliases_changed(self, payload, libdata_of_payload)
+        if rebound:
+            filename_base = getattr(self, 'filename_base', '?')
+            if _strict_cache_mode():
+                raise StaleProxyCacheError(
+                    f"numbox: {filename_base} {rebound}; {_PROXY_CACHE_STRICT_ENV} is set, so the stale entry was "
+                    "left on disk for inspection instead of being discarded and recompiled"
+                )
+            warnings.warn(
+                f"numbox: discarding a stale numba cache entry and recompiling: {filename_base} {rebound}",
+                StaleProxyCacheWarning,
+                stacklevel=3,
+            )
+            return None
         return orig_rebuild(self, target_context, payload)
     return rebuild
+
+
+# The first element of the key under which numbox records, in a function's own cache index, the aliases that the
+# function's globals held when an entry was written. numba's keys begin with a signature, so no key of numba's equals
+# a key that begins with this string, and numba alone never looks such a key up.
+_HELD_RECORD = "numbox-held-aliases"
+
+
+def _object_code(libdata):
+    """Return the object code of a serialized library, or ``None`` if the library was not serialized as an object."""
+    _name, kind, data = libdata
+    return data[0] if kind == "object" else None
+
+
+def _held_aliases_changed(impl, payload, libdata_of_payload):
+    """Return why the entry that numba is loading no longer fits the function's globals, or ``None`` if it fits.
+
+    The result is the rest of a sentence whose subject is the entry, for the warning and the error.
+
+    numba compiles the value of a global into a function and does not record it in the entry's key. An entry would
+    therefore still load after a global that held one numbox function was bound to another, and the caller would call
+    the first. :func:`_recording_save` records, beside each entry, the aliases that the function could reach when the
+    entry was written and a digest of the entry's code. This function compares the record with the aliases that the
+    function reaches now.
+
+    The function also reports a record whose digest differs from the digest of the entry's code. A process that ends
+    after numba saved an entry and before numbox saved the record leaves the record of the entry before it. That
+    record can name the functions that the globals hold now although the entry was compiled for others.
+
+    The result is ``None`` for an entry without a record, which then loads as it would without this check. It is
+    also ``None`` if the record cannot be read.
+    """
+    try:
+        active = getattr(_active, "caches", None)
+        if not active:
+            return None
+        cache, sig, target_context = active[-1]
+        if target_context is None or getattr(cache, "_impl", None) is not impl:
+            return None
+        object_code = _object_code(libdata_of_payload(payload))
+        held = _held_aliases(cache._py_func)
+        # A function that reaches no alias has a record only if its entry was written while it reached one. The code
+        # of such an entry names an alias, so the record is read only then, and the load of a function that never
+        # called a numbox function reads nothing more than numba reads.
+        if held is None or object_code is None or not (held or _ALIAS_PREFIX.encode() in object_code):
+            return None
+        record = cache._cache_file.load((_HELD_RECORD, cache._index_key(sig, target_context.codegen())))
+        if record is None:
+            return None
+        digest, held_then = record
+        if digest != hashlib.sha256(object_code).hexdigest():
+            return ("has a record of the numbox functions that its globals held which belongs to another entry, so "
+                    "the record does not show which functions this entry calls")
+        if tuple(held_then) != held:
+            then, now = set(held_then), set(held)
+            return ("was cached while its globals held other numbox functions "
+                    f"(no longer held: {', '.join(sorted(then - now)) or 'none'}; "
+                    f"held now: {', '.join(sorted(now - then)) or 'none'})")
+    except Exception:
+        return None
+    return None
+
+
+def _recording_save(orig_save, impl_of_object_payload):
+    """Return a replacement for numba's ``IndexDataCacheFile.save`` that records the aliases an entry was built with.
+
+    After the replacement has saved an entry, it saves a second entry in the same index under a key that begins with
+    ``_HELD_RECORD``. The second entry is the record: a digest of the first entry's object code and the aliases that
+    :func:`~numbox.core.cache_key._held_aliases` returns for the function. :func:`_held_aliases_changed` reads the
+    record at the next load. The record lies in the same index and the same directory as the entry that it
+    describes, so numba drops both when it resets the index.
+
+    The replacement saves no record for a save that is not part of ``Cache.save_overload``, and none for a function
+    for which ``_held_aliases`` returns ``None``, such as a function of numbox itself. For a function that reaches no
+    alias, it saves a record only if the index already holds one, which the new record then replaces.
+    """
+    def save(self, key, data):
+        orig_save(self, key, data)
+        active = getattr(_active, "caches", None)
+        if not active:
+            return
+        cache, _sig, target_context = active[-1]
+        if target_context is not None or getattr(cache, "_cache_file", None) is not self:
+            return
+        try:
+            libdata = data[0] if isinstance(cache._impl, impl_of_object_payload) else data
+            object_code = _object_code(libdata)
+            held = _held_aliases(cache._py_func)
+            if held is None or object_code is None:
+                return
+            # An entry whose function reaches no alias needs no record. An earlier record under the same key would
+            # describe the entry that this save replaced, so it is replaced as well.
+            if not held and self.load((_HELD_RECORD, key)) is None:
+                return
+            record = (hashlib.sha256(object_code).hexdigest(), held)
+        except Exception:
+            return
+        orig_save(self, (_HELD_RECORD, key), record)
+    return save
 
 
 def _install_cache_alias_guard():
@@ -909,8 +1026,9 @@ def _install_cache_alias_guard():
     module, which imports this one, so the check is installed before such a caller loads. The same holds for a cached
     caller of a ``cres`` function, because ``numbox.utils.highlevel`` imports this module. A cached function that refers
     to no alias may load before this module is imported, and it needs no check. numba's ``CUDACacheImpl`` derives from
-    ``CacheImpl`` directly, so CUDA cache loads are not checked. If numba lacks one of the two classes, nothing is
-    installed.
+    ``CacheImpl`` directly, so CUDA cache loads are not checked. The function also replaces the ``save`` of numba's
+    ``IndexDataCacheFile`` with :func:`_recording_save`, which writes the record that the check compares at a load. If
+    numba lacks one of the two classes or that method, nothing is installed.
     """
     from numba.core import caching
     # A second call, after a reload of this module, returns here, so the methods are not wrapped twice.
@@ -924,9 +1042,11 @@ def _install_cache_alias_guard():
         (caching.CodeLibraryCacheImpl, _guarded_rebuild(caching.CodeLibraryCacheImpl.rebuild,
                                                         lambda payload: payload)),
     ]
+    save = _recording_save(caching.IndexDataCacheFile.save, caching.CompileResultCacheImpl)
     caching._numbox_proxy_alias_guard = True
     for impl, rebuild in wrapped:
         impl.rebuild = rebuild
+    caching.IndexDataCacheFile.save = save
 
 
 try:
