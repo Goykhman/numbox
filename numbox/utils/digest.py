@@ -31,8 +31,7 @@ def _fingerprint_or_none(describe, value):
     a kernel or a derive then compile without a cache. A digest only names code and cannot disable caching. It asks
     first with ``_FOLD_NAMED_FOR_DIGEST``, under which an ``@intrinsic`` that a module attribute holds is left out
     instead of raising, and then, if ``describe`` still raises, without ``fold_named``. That call leaves every such
-    attribute out. Its text still holds the data that the function reads as module attributes, which the best-effort
-    fingerprint omits.
+    attribute out. Its text still holds the data that the function reads as module attributes.
     """
     for fold_named in (_FOLD_NAMED_FOR_DIGEST, False):
         try:
@@ -58,7 +57,7 @@ def digest(subject, fns):
 
     numbox compiles a struct, a kernel or a derive without a cache when its function calls a helper without a
     fingerprint through a module, as in ``helpers.step(x)``. A digest only names code. For such a function, the hash
-    therefore folds the fingerprint that the alias of a ``@proxy`` function has. That fingerprint holds the data that
+    therefore folds the function's fingerprint without the helper. That fingerprint holds the data that
     the function reads as module attributes, and each dispatcher among them that has a fingerprint. It leaves out
     every other function, class and type that the function reads as a module attribute. An edit to the helper therefore
     leaves the hash unchanged. An ``@intrinsic`` of the user's that a module attribute holds is the exception. The hash
@@ -66,8 +65,9 @@ def digest(subject, fns):
     leaves the hash unchanged.
 
     For a Python function or a dispatcher, the hash is the same in every process. The weaker fingerprint puts the name
-    of a value's type in place of each value without a fingerprint, and it leaves out module attributes, so an edit to
-    such a value or attribute leaves the hash unchanged. An ``@intrinsic`` of the user's gets no such name: the weaker
+    of a value's type in place of each value without a fingerprint, so an edit to such a value leaves the hash
+    unchanged. It holds the module attributes that the function reads, with the same placeholder for an attribute
+    whose value has no fingerprint. An ``@intrinsic`` of the user's gets no such name: the weaker
     fingerprint walks the function that the decorator wraps in the same way. A cloudpickle can differ in every process,
     as it does for an object whose class is defined in the script that runs.
     """
@@ -104,11 +104,11 @@ def digest(subject, fns):
                 # best-effort fingerprint still folds the constants, closure values, defaults and globals that have
                 # one. It sorts the elements of sets, so the result does not depend on PYTHONHASHSEED. It puts the
                 # name of the type in place of each value without a fingerprint, except an @intrinsic of the user's,
-                # whose definition function it walks in the same way, and it omits the module attributes that the
-                # function reads. An edit to such a value, or to such an attribute, therefore leaves the digest
-                # unchanged. A SQLite registration named after the digest then loads the code compiled before the
-                # edit.
-                text = _fingerprint_function_best_effort(py)
+                # whose definition function it walks in the same way. It folds the module attributes that the
+                # function reads, with the same placeholder for an attribute whose value has no fingerprint. An edit
+                # to a value without a fingerprint therefore leaves the digest unchanged. A SQLite registration
+                # named after the digest then loads the code compiled before the edit.
+                text = _fingerprint_function_best_effort(py, fold_module_attrs=True)
             h.update(text.encode("utf-8"))
             continue
         # A callable without code, such as a functools.partial, a builtin or a callable object, is hashed as a

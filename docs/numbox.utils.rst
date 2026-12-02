@@ -531,9 +531,8 @@ new code, which is compiled again. The fingerprint of a function is built from:
 - the value of each global that it reads by name;
 - the value of each module attribute that it reads, such as ``cfg.SCALE``, when the value is a number, a string,
   an array or another kind of data, or a dispatcher;
-- each function or class that it reads as a module attribute, as in ``helpers.op(x)``. Only the fingerprint of a struct
-  method, a formula, a derive and a ``digest`` has this item. The alias of a ``@proxy`` or ``cres`` function leaves it
-  out. The item holds one of two things:
+- each function or class that it reads as a module attribute, as in ``helpers.op(x)``. The item holds one of two
+  things:
 
   - the function's own fingerprint, for a function that numba compiles from the function's own content. These are a
     Python function, such as a ``@register_jitable`` helper, a ``cres`` function, a numba ``ExternalFunction`` and a
@@ -548,13 +547,14 @@ new code, which is compiled again. The fingerprint of a function is built from:
 - the type that a numba type or a NumPy dtype object stands for, for each one that it reads as a module attribute,
   as in ``helpers.T(x)`` where ``helpers.T`` holds ``numba.float32`` or ``np.dtype("float32")``. A type that a module
   of NumPy, numba, numbox or the standard library holds, such as ``numba.float64`` read through ``numba``, adds
-  nothing. The fingerprints that have the item above have this one;
+  nothing;
 - the same for each attribute that it reads through a module among its default arguments, as in
-  ``def f(x, m=helpers)``, in the fingerprints that have the two items above;
+  ``def f(x, m=helpers)``;
 - for each function or dispatcher among these values, that function's own fingerprint, and the options that a dispatcher
-  compiles under. The fingerprint of a struct method, a formula and a derive also holds the ``locals`` of a dispatcher,
-  the names of the dispatcher's variables when it has ``locals``, and the signatures that it was declared with. The
-  fingerprint that ``digest`` computes for a callback holds them in some cases only.
+  compiles under. The fingerprint of a struct method, a formula, a derive and the body of a ``@proxy`` or ``cres``
+  function also holds the ``locals`` of a dispatcher, the names of the dispatcher's variables when it has ``locals``,
+  and the signatures that it was declared with. The fingerprint that ``digest`` computes for a callback holds them in
+  some cases only.
 
 The fingerprint leaves out a class of your own, such as a jitclass, that the function reads as a module attribute. A
 struct method, a formula or a derive that reads an ``@intrinsic`` of your own that way has no fingerprint, as the next
@@ -643,29 +643,30 @@ If a SQLite function keeps returning old results
 
 A SQLite aggregate, window or table-valued function can keep running code compiled from an earlier version of its
 callbacks. This happens when a callback reads a value without a fingerprint: ``digest`` then computes a weaker
-fingerprint for the callback. The weaker fingerprint still covers the callback's code and the values of the globals it
-reads by name. It puts the name of each value's type in place of a value without a fingerprint, though, and it leaves
-out every module attribute. An ``@intrinsic`` of your own is the exception: the weaker fingerprint covers the function
-that the decorator wraps in the same way, so two intrinsics that a factory makes over different values with a
-fingerprint, such as two numbers, give two anchors. Two intrinsics that it makes over two numba types, such as
+fingerprint for the callback. The weaker fingerprint still covers the callback's code, the values of the globals it
+reads by name and the values it reads as module attributes, such as ``config.SCALE`` or ``helpers.op``. It puts the
+name of each value's type in place of a value without a fingerprint, though, whether the callback reads the value by
+name or as a module attribute. An ``@intrinsic`` of your own is the exception: the weaker fingerprint covers the
+function that the decorator wraps in the same way, so two intrinsics that a factory makes over different values with
+a fingerprint, such as two numbers, give two anchors. Two intrinsics that it makes over two numba types, such as
 ``float32`` and ``float64``, share one anchor, because a numba type has no fingerprint, and the second of them in a
 process runs the code compiled for the first. A callback that calls the intrinsic through a jitted function that the
 factory makes shares one anchor too, because such a jitted function has no fingerprint and gets a placeholder. Two
 intrinsics also share one anchor if their definition calls a helper function without a fingerprint that holds the
-number, such as a codegen helper that reads ``int64`` by its bare name. A later change to a value without a fingerprint,
-or to a module attribute that the callback reads, therefore leaves the anchor's name unchanged. The registration then
-loads the code compiled before the change, and numbox gives no warning.
+number, such as a codegen helper that reads ``int64`` by its bare name. A later change to a value without a fingerprint
+therefore leaves the anchor's name unchanged. The registration then loads the code compiled before the change, and
+numbox gives no warning.
 
 A callback that calls a helper without a fingerprint through a module, as in ``helpers.step(x)``, can also keep running
 old code. A struct method, a formula or a derive that does so compiles without a cache. A SQLite registration stays
-cached, and ``digest`` computes for the callback the fingerprint that the alias of a ``@proxy`` function has. That
-fingerprint holds the data that the callback reads as module attributes, such as ``config.SCALE``, and each dispatcher
-among them that has a fingerprint. It leaves out every other function, class and type that the callback reads as a
-module attribute, and the helper is one of them. It also leaves out the declared types of every dispatcher, the
-callback's own included. A change to such a function, class or type leaves the anchor's name unchanged. An
-``@intrinsic`` of your own that the callback calls through a module is the exception: ``digest`` leaves only the
-intrinsic out and keeps the rest of the callback's full fingerprint. An edit to the intrinsic then leaves the anchor's
-name unchanged.
+cached, and ``digest`` computes the callback's full fingerprint without the functions, classes and types that the
+callback reads as module attributes. That fingerprint holds the data that the callback reads as module attributes, such
+as ``config.SCALE``, and each dispatcher among them that has a fingerprint. It leaves out every other function, class
+and type that the callback reads as a module attribute, and the helper is one of them. It also leaves out the declared
+types of every dispatcher, the callback's own included. A change to such a function, class or type leaves the anchor's
+name unchanged. An ``@intrinsic`` of your own that the callback calls through a module is the exception: ``digest``
+leaves only the intrinsic out and keeps the rest of the callback's full fingerprint. An edit to the intrinsic then
+leaves the anchor's name unchanged.
 
 For a SQLite callback, the weaker fingerprint is the common case. A step callback receives the number of SQL arguments
 as ``argc`` and the address of SQLite's array of pointers to the argument values as ``argv_pp``, as the docstring of
@@ -674,11 +675,10 @@ as ``argc`` and the address of SQLite's array of pointers to the argument values
 ``@intrinsic``, before numba's ``carray`` makes an array of the address. ``digest`` therefore always computes the weaker
 fingerprint for a callback that reads its arguments this way.
 
-Read the values that a callback depends on as names in the callback's own module, as in ``from config import SCALE``,
-not as module attributes such as ``config.SCALE``, which the weaker fingerprint leaves out. This is the reverse of the
-advice for a full fingerprint, where reaching a value through its module keeps a struct cached. Delete the
-registration's anchor and its cache files after a change that the weaker fingerprint does not cover, such as an edit to
-a helper without a fingerprint. The anchor is ``numbox-sqlite-udaf/udaf_<name>_<digest>.py`` for an aggregate,
+The weaker fingerprint covers a value that the callback reads by name, as in ``from config import SCALE``, and a value
+that it reads as a module attribute, as in ``config.SCALE``, if the value has a fingerprint. Delete the registration's
+anchor and its cache files after a change that the weaker fingerprint does not cover, such as an edit to a helper
+without a fingerprint. The anchor is ``numbox-sqlite-udaf/udaf_<name>_<digest>.py`` for an aggregate,
 ``numbox-sqlite-udaf/wudaf_<name>_<digest>.py`` for a window function and ``numbox-sqlite-tvf/tvf_<name>_<digest>.py``
 for a table-valued function. Its cache files start with the same name
 (:ref:`where the generated code is written <utils_generated_code_location>`).

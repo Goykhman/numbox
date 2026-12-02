@@ -2,11 +2,11 @@
 
 The tests check that a proxied function returns its body's result and that a jitted caller calls the body's alias
 instead of embedding a copy. numba must be able to cache such a caller. The alias must be the same in every process,
-and it must differ for bodies that differ in code, captured values or jit options. If the fingerprint cannot separate
-two bodies, numbox publishes the second under a name of its own, retires the shared alias and warns. Other tests cover
-the stub and the trap of an absent C symbol, the lock around the alias registry, exceptions raised in a body, and
-``open_libm``, the helper that opens the math library. The repair of stale cached callers is tested in
-``test_proxy_cache_stale.py``.
+and it must differ for bodies that differ in code, captured values, values read through a module or jit options. If
+the fingerprint cannot separate two bodies, numbox publishes the second under a name of its own, retires the shared
+alias and warns. Other tests cover the stub and the trap of an absent C symbol, the lock around the alias registry,
+exceptions raised in a body, and ``open_libm``, the helper that opens the math library. The repair of stale cached
+callers is tested in ``test_proxy_cache_stale.py``.
 """
 import importlib
 import math
@@ -432,7 +432,7 @@ def test_cached_factory_functions_each_run_their_own_body(tmp_path):
         assert done.returncode == 0, done.stderr
         return done.stdout.splitlines()
 
-    explained = ["EXPLAIN_WRAPPER ValueError", "EXPLAIN_BODY flags numbox settings"]
+    explained = ["EXPLAIN_WRAPPER ValueError", "EXPLAIN_BODY alias flags numbox settings"]
     calls = ["PY", "DISPATCHER", "VALUE"]
     assert run("2,3") == [f"{call} 101.0 2.0 3.0" for call in calls] + ["BODY_HITS 0", *explained]
     assert run("2,3,4") == [f"{call} 101.0 2.0 3.0 4.0" for call in calls] + ["BODY_HITS 2", *explained]
@@ -717,7 +717,7 @@ def test_explain_cache_key_names_the_body_for_an_uncached_wrapper():
     product = make(2.0)
     with pytest.raises(ValueError, match=r"wrapper of a @proxy function.*\.as_func"):
         explain_cache_key(product)
-    assert sorted(explain_cache_key(product.as_func)) == ["flags", "numbox", "settings"]
+    assert sorted(explain_cache_key(product.as_func)) == ["alias", "flags", "numbox", "settings"]
 
 
 def test_proxy_redefinition_keeps_callers_on_their_own_body():
@@ -1233,6 +1233,168 @@ def test_bodies_the_fingerprint_cannot_separate_are_detected_rather_than_rebound
 
     assert call_first(2.5) == 2.0
     assert call_second(2.5) == 3.0
+
+
+def _module_attribute_pair(kind):
+    """Return two values for one module attribute, the argument of a call, and the two results that the bodies must give.
+
+    ``kind`` selects what the attribute holds: a ufunc, a ``@register_jitable`` function or a number. The bodies of the
+    tests below call the attribute for the first two kinds and multiply by it for the third.
+    """
+    from numba.extending import register_jitable
+
+    if kind == "ufunc":
+        return np.floor, np.ceil, 2.5, (2.0, 3.0)
+    if kind == "jitable":
+        return register_jitable(lambda x: 2.0 * x), register_jitable(lambda x: 3.0 * x), 1.0, (2.0, 3.0)
+    return 2.0, 3.0, 1.0, (2.0, 3.0)
+
+
+@pytest.mark.parametrize("kind", ["ufunc", "jitable", "data"])
+@pytest.mark.parametrize("walk", ["strict", "best-effort"])
+def test_bodies_that_differ_in_a_module_attribute_get_an_alias_each(kind, walk):
+    """Two bodies with one source that read different values through a module get two aliases, and each caller its own.
+
+    A factory binds a module attribute and decorates a body that reads it, twice. numba compiles the value of the
+    attribute into each body. If both bodies had one alias, numbox would take the second for the first registered
+    again and publish its address under the shared alias, so a caller compiled afterwards would call the second body
+    for the first. With ``best-effort``, the body also calls an ``@intrinsic``, which has no fingerprint, so its alias
+    comes from the walk that puts a placeholder in place of such a value.
+    """
+    import types
+
+    from numbox.core.proxy.proxy import AliasCollisionWarning
+    from numbox.utils.clock import monotonic_ns
+
+    helpers = types.ModuleType("helpers")
+    first_value, second_value, at, wanted = _module_attribute_pair(kind)
+
+    def make(value):
+        helpers.op = value
+        if kind == "data" and walk == "strict":
+            @proxy(float64(float64))
+            def body(x):
+                return helpers.op * x
+        elif kind == "data":
+            @proxy(float64(float64))
+            def body(x):
+                monotonic_ns()
+                return helpers.op * x
+        elif walk == "strict":
+            @proxy(float64(float64))
+            def body(x):
+                return helpers.op(x)
+        else:
+            @proxy(float64(float64))
+            def body(x):
+                monotonic_ns()
+                return helpers.op(x)
+        return body
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", AliasCollisionWarning)
+        first = make(first_value)
+        second = make(second_value)
+    assert first._numbox_proxy_alias != second._numbox_proxy_alias, "the two bodies computed one alias"
+
+    @njit(float64(float64))
+    def call_first(x):
+        return first(x)
+
+    @njit(float64(float64))
+    def call_second(x):
+        return second(x)
+
+    assert (first(at), second(at)) == wanted
+    assert (call_first(at), call_second(at)) == wanted, "a jitted caller ran the body of the other function"
+
+
+@pytest.mark.parametrize("kind", ["ufunc", "jitable", "data"])
+def test_cres_functions_that_differ_in_a_module_attribute_get_a_name_each(kind):
+    """Two ``cres`` functions with one source that read different values through a module do not share an alias.
+
+    Each is registered under the name made from its own alias, without a number. Two functions that shared an alias
+    would get that name and the same name with a number, and numbox would then load no cached caller that holds either
+    as a constant.
+    """
+    import types
+
+    from numbox.utils.highlevel import cres
+
+    helpers = types.ModuleType("helpers")
+    first_value, second_value, at, wanted = _module_attribute_pair(kind)
+
+    def make(value):
+        helpers.op = value
+        if kind == "data":
+            @cres(float64(float64))
+            def body(x):
+                return helpers.op * x
+        else:
+            @cres(float64(float64))
+            def body(x):
+                return helpers.op(x)
+        return body
+
+    first, second = make(first_value), make(second_value)
+    assert first._numbox_jit_alias.endswith("_jit") and second._numbox_jit_alias.endswith("_jit"), (
+        f"a function got a numbered name, so the two share an alias: {first._numbox_jit_alias}, "
+        f"{second._numbox_jit_alias}"
+    )
+    assert first._numbox_jit_alias != second._numbox_jit_alias
+
+    @njit(float64(float64))
+    def call_first(x):
+        return first(x)
+
+    @njit(float64(float64))
+    def call_second(x):
+        return second(x)
+
+    assert (call_first(at), call_second(at)) == wanted, "a caller of a constant ran the other function"
+
+
+def test_bodies_that_differ_in_a_module_attribute_without_a_fingerprint_are_detected():
+    """Two bodies that differ in a module attribute that holds a ctypes pointer built from a raw address collide.
+
+    Such a pointer has no fingerprint, so both bodies compute one alias. numbox compares the two pointers, publishes
+    the second body under a name of its own and warns with ``AliasCollisionWarning``, as it does for two bodies that
+    capture such pointers. Each caller in this process reaches its own body.
+    """
+    import ctypes
+    import types
+
+    from numbox.core.proxy.proxy import AliasCollisionWarning, _ABSENT_ALIASES
+
+    libm = open_libm()
+    if libm is None:
+        pytest.skip("No math library discoverable to take two distinct symbol addresses from")
+    proto = ctypes.CFUNCTYPE(ctypes.c_double, ctypes.c_double)
+    helpers = types.ModuleType("helpers")
+
+    def make(addr):
+        helpers.fp = proto(addr)
+
+        @proxy(float64(float64))
+        def body(x):
+            return helpers.fp(x)
+        return body
+
+    first = make(ctypes.cast(libm.floor, ctypes.c_void_p).value)
+    with pytest.warns(AliasCollisionWarning):
+        second = make(ctypes.cast(libm.ceil, ctypes.c_void_p).value)
+    assert first._numbox_proxy_alias != second._numbox_proxy_alias
+    assert first._numbox_proxy_alias in _ABSENT_ALIASES, "the shared name still identifies a body"
+
+    @njit(float64(float64))
+    def call_first(x):
+        return first(x)
+
+    @njit(float64(float64))
+    def call_second(x):
+        return second(x)
+
+    assert (call_first(2.5), call_second(2.5)) == (2.0, 3.0), "a jitted caller ran the body of the other function"
 
 
 def test_a_retired_alias_stays_retired_when_its_body_is_registered_again():

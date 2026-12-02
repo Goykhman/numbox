@@ -54,8 +54,9 @@ def make_proxy_name(name):
 def _body_fingerprint(func, opaque=None):
     """Return a fingerprint of ``func``'s body that is the same in every process.
 
-    The fingerprint covers the bytecode, the constants, the default arguments, the values of the closure cells and the
-    values of the globals that the body reads. The docstring is one of the constants, so an edit to the docstring alone
+    The fingerprint covers the bytecode, the constants, the default arguments and the values of the closure cells. It
+    also covers the values of the globals that the body reads and the values that it reads as attributes of a module,
+    such as ``cfg.SCALE`` or ``helpers.op``. The docstring is one of the constants, so an edit to the docstring alone
     changes the fingerprint. A value that has no form stable across processes enters as a placeholder for its type. An
     ``@intrinsic`` of the user's is the exception: its definition function is walked in the same way. If ``opaque`` is a
     list, each such value and each such intrinsic is appended to it. :func:`_publish_cfunc_alias` compares those values
@@ -64,13 +65,15 @@ def _body_fingerprint(func, opaque=None):
     # The strict walker raises on the first value that has no canonical form. The body of a binding usually calls one
     # such value, the @intrinsic _call_lib_func. The best-effort walker then folds every value that it can
     # canonicalize, and it folds a placeholder for each other value. Two bodies that differ only in a captured value
-    # therefore still have different fingerprints: closures that a factory makes over different C symbol names, or a
-    # redefinition that changes only a literal. Unlike the strict walker, the best-effort walker does not fold the
-    # module attributes that the body reads, such as cfg.SCALE.
+    # therefore still have different fingerprints. Examples are closures that a factory makes over different C symbol
+    # names, and a redefinition that changes only a literal. Both walkers fold the module attributes that the body
+    # reads. The strict walker is not asked again without them. Its text would leave out an attribute that holds a
+    # value without a fingerprint. Two bodies that differ only in that value would then pass for one body registered
+    # twice.
     try:
-        return _fingerprint_function(func, set())
+        return _fingerprint_function(func, set(), fold_named=True)
     except (_Unfingerprintable, RecursionError):
-        return _fingerprint_function_best_effort(func, opaque)
+        return _fingerprint_function_best_effort(func, opaque, fold_module_attrs=True)
 
 
 def _seed_independent(option):
@@ -461,16 +464,17 @@ def proxy(sig, jit_options: Optional[dict] = None):
         assert isinstance(func, PyFunctionType)
         # The function belongs to the caller's module, not to numbox. It is therefore marked, so that numbox keys its
         # cache (see numbox.core.cache_key).
-        with _keyed(func):
+        # Callers call the body through an alias that is the same in every process, not through numba's name for the
+        # body's C entry point. That name contains a tag from a per-process counter (see _stable_cfunc_alias). The
+        # alias is computed before the compile, because it is also part of the key under which numba caches the body.
+        opaque = []
+        stable_alias = _stable_cfunc_alias(func, main_sig, jit_options, opaque)
+        with _keyed(func, stable_alias):
             func_jit = njit(sig, **jit_options)(func)
         # Under NUMBA_DISABLE_JIT=1, njit returns the Python function itself, which has no get_compile_result, so the
         # decoration fails here with an AttributeError.
         cres = func_jit.get_compile_result(main_sig)
         as_func = DeriveWAP(cres)
-        # Callers call the body through an alias that is the same in every process, not through numba's name for the
-        # body's C entry point. That name contains a tag from a per-process counter (see _stable_cfunc_alias).
-        opaque = []
-        stable_alias = _stable_cfunc_alias(func, main_sig, jit_options, opaque)
         cfunc_alias = _publish_cfunc_alias(
             stable_alias,
             cres.library.get_pointer_to_function(cres.fndesc.llvm_cfunc_wrapper_name),

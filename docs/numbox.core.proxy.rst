@@ -260,10 +260,10 @@ constant; see `Holding the function as a module-level constant`_.
 
 The name at the end of the warning is the alias of the compiled body: a symbol that numbox registers in each process,
 through which callers reach the body. numbox computes the alias from the body's code and the values it captures
-(closure variables, defaults and the globals it reads), from the function's module and name, and from its signature and
-jit options. The same body therefore has the same alias in every process. Any change to those inputs renames the alias.
-A caller that holds ``.as_func`` as a module-level constant refers to the alias with ``_jit`` appended, and the warning
-then shows that name.
+(closure variables, defaults, the globals it reads and the values it reads as attributes of a module, such as
+``helpers.op``), from the function's module and name, and from its signature and jit options. The same body therefore
+has the same alias in every process. Any change to those inputs renames the alias. A caller that holds ``.as_func`` as
+a module-level constant refers to the alias with ``_jit`` appended, and the warning then shows that name.
 
 numba's cache key for a caller :ref:`does not include the callees <cache_key_leaves_out>`, so numbox checks each cache
 entry as numba loads it, and discards and recompiles an entry that refers to an alias this process has not registered.
@@ -415,9 +415,8 @@ only in that process. Two functions compute one alias in four cases:
 - a module is reloaded, which compiles its proxied functions again;
 - a function that builds proxied functions is called twice with equal arguments;
 - one function is decorated twice with the same signature and options;
-- two bodies differ only in a value that the alias leaves out. Examples are a captured ufunc or ``math`` function, a
-  module attribute that holds a function, a ufunc or a class, as in ``helpers.op(x)``, and a value that is not the same
-  in every process, which `If numbox warns of an alias collision`_ describes.
+- two bodies differ only in a value that the alias leaves out. Examples are a captured ufunc or ``math`` function, and
+  a value that is not the same in every process, which `If numbox warns of an alias collision`_ describes.
 
 In a process where two functions share an alias, numbox does not load a cached caller that holds either function as a
 module-level constant. Another process may create the two functions in the other order, so the alias does not identify

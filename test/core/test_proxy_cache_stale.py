@@ -583,34 +583,26 @@ def test_a_caller_of_a_cres_constant_is_repaired_after_an_edit(tmp_path):
 def _write_shared_alias_scenario(tmp_path):
     """Write a factory that makes two ``cres`` functions with one alias, a cached caller of one, and the probe.
 
-    The two functions call ``twin_helpers.op``, a module attribute that holds ``numpy.sin`` for one and ``numpy.cos``
-    for the other. numba compiles the ufunc into each function, but the alias leaves a ufunc out, so both functions
-    compute one alias. ``TWINS`` selects which of them the process makes: ``alone`` makes only the sine, and
-    ``sin_first`` and ``cos_first`` make both in that order. The caller holds the sine as a constant.
+    The two functions call the ufunc that the factory passes them as a closure variable, ``numpy.sin`` for one and
+    ``numpy.cos`` for the other. numba compiles the ufunc into each function, but the alias leaves out a ufunc that a
+    function captures, so both functions compute one alias. ``TWINS`` selects which of them the process makes:
+    ``alone`` makes only the sine, and ``sin_first`` and ``cos_first`` make both in that order. The caller holds the
+    sine as a constant.
     """
-    (tmp_path / "twin_helpers.py").write_text(textwrap.dedent('''
-        """A module attribute that holds a ufunc. The functions in twin_ops read it, and the factory there rebinds it."""
-        import numpy
-
-        op = numpy.sin
-    '''), encoding="utf-8")
     (tmp_path / "twin_ops.py").write_text(textwrap.dedent('''
-        """Two functions that one factory makes. Their code is equal, and they differ in the ufunc compiled in."""
+        """Two functions that one factory makes. Their code is equal, and they differ in the ufunc that each captures."""
         import os
 
         import numpy
         from numba.core.types import float64
 
-        import twin_helpers
         from numbox.utils.highlevel import cres
 
 
         def make(op):
-            twin_helpers.op = op
-
             @cres(float64(float64))
             def twin(x):
-                return twin_helpers.op(x)
+                return op(x)
             return twin
 
 
@@ -1097,6 +1089,165 @@ def test_cached_callers_follow_a_global_that_holds_another_proxied_function(tmp_
     assert "rebound_proxy_callers.plain-" not in rebound["WARNINGS"], rebound["WARNINGS"]
     again = _fields(_run_probe(probe, env))
     assert (again["STATS_call_value"], again["RESULT_gu_value"], again["WARNINGS"]) == ("served", "2.0", ""), again
+
+
+def _write_module_attribute_scenario(tmp_path):
+    """Write cached bodies that read a module attribute, a cached caller of one, and the probe; return the probe.
+
+    ``attr_ops`` holds a factory that binds ``attr_helpers.op`` and decorates a body that calls it, once for
+    ``numpy.floor`` and once for ``numpy.ceil``. ``BODY`` selects the decorator: ``proxy``, ``intrinsic`` for a
+    ``@proxy`` body that also calls an ``@intrinsic``, which leaves it without a full fingerprint, or ``cres``. Each
+    body compiles with ``cache=True``. ``attr_ops`` also holds ``PICKED``, a cached ``@proxy`` function at module
+    level that calls ``attr_picked.op``, and ``PICK`` selects whether that attribute holds the floor or the ceiling.
+    ``attr_callers`` holds a cached caller of ``PICKED``. No file changes between runs, so numba's own key for each
+    body and for the caller is the same in every run.
+    """
+    (tmp_path / "attr_helpers.py").write_text('"""An attribute that the factory in attr_ops binds."""\nop = None\n',
+                                              encoding="utf-8")
+    (tmp_path / "attr_picked.py").write_text(textwrap.dedent('''
+        """An attribute that holds one of two ufuncs. An environment variable selects which."""
+        import os
+
+        import numpy
+
+        op = numpy.floor if os.environ["PICK"] == "floor" else numpy.ceil
+    '''), encoding="utf-8")
+    (tmp_path / "attr_ops.py").write_text(textwrap.dedent('''
+        """Bodies with one source each that differ in the function that a module attribute holds.
+
+        The decorators stand below line 8, which proxy requires.
+        """
+        import os
+
+        import numpy
+        from numba.core.types import float64
+
+        import attr_helpers
+        import attr_picked
+        from numbox.core.proxy.proxy import proxy
+        from numbox.utils.clock import monotonic_ns
+        from numbox.utils.highlevel import cres
+
+        SIG = float64(float64)
+
+
+        def make(op):
+            attr_helpers.op = op
+            if os.environ["BODY"] == "cres":
+                @cres(SIG, cache=True)
+                def body(x):
+                    return attr_helpers.op(x)
+            elif os.environ["BODY"] == "intrinsic":
+                @proxy(SIG, jit_options={"cache": True})
+                def body(x):
+                    monotonic_ns()
+                    return attr_helpers.op(x)
+            else:
+                @proxy(SIG, jit_options={"cache": True})
+                def body(x):
+                    return attr_helpers.op(x)
+            return body
+
+
+        FLOOR = make(numpy.floor)
+        CEIL = make(numpy.ceil)
+
+
+        @proxy(SIG, jit_options={"cache": True})
+        def PICKED(x):
+            return attr_picked.op(x)
+    '''), encoding="utf-8")
+    (tmp_path / "attr_callers.py").write_text(textwrap.dedent('''
+        """Jitted callers of the two factory products, and a cached caller of the function at module level."""
+        from numba import njit
+        from numba.core.types import float64
+
+        from attr_ops import CEIL, FLOOR, PICKED
+
+
+        @njit(float64(float64))
+        def call_floor(x):
+            return FLOOR(x)
+
+
+        @njit(float64(float64))
+        def call_ceil(x):
+            return CEIL(x)
+
+
+        @njit(float64(float64), cache=True)
+        def call_picked(x):
+            return PICKED(x)
+    '''), encoding="utf-8")
+    probe = tmp_path / "attr_probe.py"
+    probe.write_text(textwrap.dedent('''
+        import os
+        import warnings
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            import attr_callers
+            import attr_ops
+            print("JITTED", attr_callers.call_floor(2.5), attr_callers.call_ceil(2.5), flush=True)
+            print("PICKED", attr_ops.PICKED(2.5), attr_callers.call_picked(2.5), flush=True)
+        if os.environ["BODY"] != "cres":
+            print("PYTHON", attr_ops.FLOOR(2.5), attr_ops.CEIL(2.5), flush=True)
+        fn = attr_callers.call_picked
+        hits = sum(fn.stats.cache_hits.values())
+        misses = sum(fn.stats.cache_misses.values())
+        state = "served" if hits and not misses else "compiled" if misses and not hits else f"{hits}/{misses}"
+        print("STATS_call_picked", state, flush=True)
+        print("WARNINGS", " | ".join(f"{w.category.__name__}: {w.message}".replace("\\n", " ") for w in caught))
+        print("DONE ok", flush=True)
+    '''), encoding="utf-8")
+    return probe
+
+
+@pytest.mark.parametrize("body", ["proxy", "intrinsic", "cres"])
+def test_cached_bodies_that_differ_in_a_module_attribute_keep_their_own_code(tmp_path, body):
+    """Two cached bodies with one source that read different functions through a module each run their own code.
+
+    numba's key for a body holds its bytecode and closure, and both are equal for the two bodies. numbox adds the
+    body's alias to the key, and the alias holds what the attribute holds. Without the alias in the key, the second
+    body would load the code that numba cached for the first, in the run that fills the cache and in each later run.
+    """
+    probe = _write_module_attribute_scenario(tmp_path)
+    env = _probe_env(tmp_path, "nbcache")
+    env.update(BODY=body, PICK="floor")
+    for run in ("cold", "warm"):
+        fields = _fields(_run_probe(probe, env))
+        assert fields["JITTED"] == "2.0 3.0", f"on the {run} run, a jitted caller ran the other body\n{fields}"
+        if body != "cres":
+            assert fields["PYTHON"] == "2.0 3.0", f"on the {run} run, a call from Python ran the other body\n{fields}"
+        assert "AliasCollisionWarning" not in fields["WARNINGS"], fields["WARNINGS"]
+
+
+def test_a_cached_body_and_its_cached_caller_follow_a_module_attribute_across_runs(tmp_path):
+    """A cached ``@proxy`` body compiles again after a module attribute that it calls holds another function.
+
+    The body's file is the same in every run, and so is numba's key for the body. The body's alias holds what the
+    attribute holds, and numbox's part of the key holds the alias, so the run after the change finds no entry for the
+    body and compiles it. The cached caller refers to the alias of the run that cached it. numbox discards the
+    caller's entry with a warning, and the caller loads from the cache in the run after that.
+    """
+    probe = _write_module_attribute_scenario(tmp_path)
+    env = _probe_env(tmp_path, "nbcache")
+    env.update(BODY="proxy", PICK="floor")
+    assert _warm(probe, env)["PICKED"] == "2.0 2.0"
+    warm = _warm(probe, env)
+    assert (warm["PICKED"], warm["STATS_call_picked"]) == ("2.0 2.0", "served"), warm
+
+    env["PICK"] = "ceil"
+    changed = _fields(_run_probe(probe, env))
+    assert changed["PICKED"] == "3.0 3.0", f"the body or its caller kept the function of the earlier run\n{changed}"
+    assert changed["STATS_call_picked"] == "compiled", changed
+    assert "attr_callers.call_picked-" in changed["WARNINGS"], f"the discard went unannounced: {changed['WARNINGS']}"
+    again = _fields(_run_probe(probe, env))
+    assert (again["PICKED"], again["STATS_call_picked"]) == ("3.0 3.0", "served"), again
+
+    env["PICK"] = "floor"
+    back = _fields(_run_probe(probe, env))
+    assert back["PICKED"] == "2.0 2.0", back
 
 
 def _rewrite(path, old, new):

@@ -13,7 +13,9 @@ function and its options. Four rules apply with ``fold_named``. A module attribu
 folded by its content or by its name, and one that holds an ``@intrinsic`` of the user's leaves its reader without a
 fingerprint. A module attribute that holds a numba type or a dtype object is folded by the identity of the type. A
 helper without a fingerprint leaves its caller without one. The text of a dispatcher holds the types that it was
-declared with. The tests state each rule, and that the text without ``fold_named`` does not change. The last tests cover
+declared with. The tests state each rule, and that the text without ``fold_named`` does not change. With
+``fold_module_attrs``, the best-effort fingerprint folds module attributes as well, with a placeholder for a value
+without a fingerprint. The last tests cover
 ``_opaque_values_match`` and the ``@proxy`` aliases that a collision retires. The tests that need a C math library skip
 if ``open_libm`` finds none.
 """
@@ -1919,3 +1921,112 @@ def test_a_live_alias_is_still_folded():
     assert _canon_value(uncollided.as_func, set()) == f"proxyfunc({uncollided._numbox_proxy_alias})", (
         "the function value of an uncollided binding stopped folding by its alias"
     )
+
+
+def test_the_best_effort_walk_folds_module_attributes_only_when_asked():
+    """With ``fold_module_attrs``, the best-effort fingerprint changes with what a module attribute holds.
+
+    Without it, the text holds no module attribute, as before, so the callers that do not ask for it keep the text
+    that they had. With it, the text holds a number by its value and a ufunc by its name.
+    """
+    helpers = types.ModuleType("helpers")
+
+    def f(x):
+        return helpers.op(x) * helpers.K
+
+    def text(fold):
+        return _fingerprint_function_best_effort(f, fold_module_attrs=fold)
+
+    helpers.op, helpers.K = np.sin, 2.0
+    plain, folded = text(False), text(True)
+    assert "module_attrs" not in plain
+    assert "helpers.K=2.0" in folded and "helpers.op=ufunc(numpy.sin)" in folded
+    helpers.K = 3.0
+    assert text(False) == plain and "helpers.K=3.0" in text(True)
+    helpers.op = np.cos
+    assert text(False) == plain and "helpers.op=ufunc(numpy.cos)" in text(True)
+
+
+def test_the_best_effort_walk_gives_a_module_attribute_without_a_fingerprint_a_placeholder():
+    """With ``fold_module_attrs``, a module attribute without a fingerprint gets a placeholder and joins ``opaque``.
+
+    Two bodies that differ only in such an attribute have one text. The values in ``opaque`` differ, so ``@proxy`` can
+    tell the two bodies apart within one process, as it does for two bodies that capture such values.
+    """
+    import ctypes
+
+    libm = open_libm()
+    if libm is None:
+        pytest.skip("No math library discoverable to take two distinct symbol addresses from")
+    proto = ctypes.CFUNCTYPE(ctypes.c_double, ctypes.c_double)
+    helpers = types.ModuleType("helpers")
+
+    def f(x):
+        return helpers.fp(x)
+
+    texts, opaques = [], []
+    for symbol in (libm.floor, libm.ceil):
+        helpers.fp = proto(ctypes.cast(symbol, ctypes.c_void_p).value)
+        opaque = []
+        texts.append(_fingerprint_function_best_effort(f, opaque, fold_module_attrs=True))
+        assert opaque and opaque[-1] is helpers.fp, "the attribute's value did not join the opaque values"
+        opaques.append(opaque)
+    assert "helpers.fp=<opaque:" in texts[0]
+    assert texts[0] == texts[1]
+    assert not _opaque_values_match(*opaques)
+
+
+def test_the_best_effort_walk_folds_a_helper_with_the_module_attributes_that_the_helper_reads():
+    """With ``fold_module_attrs``, the text of a jitted helper that the function calls holds what the helper reads.
+
+    The function reads no module attribute itself. Its helper calls ``helpers.op``, and numba compiles the ufunc that
+    the attribute holds into the helper and so into the function.
+    """
+    helpers = types.ModuleType("helpers")
+
+    @njit
+    def helper(x):
+        return helpers.op(x)
+
+    def f(x):
+        return helper(x)
+
+    texts = {}
+    for fold in (False, True):
+        texts[fold] = []
+        for op in (np.sin, np.cos):
+            helpers.op = op
+            texts[fold].append(_fingerprint_function_best_effort(f, fold_module_attrs=fold))
+    assert texts[False][0] == texts[False][1]
+    assert texts[True][0] != texts[True][1]
+
+
+def test_the_module_attribute_walk_asks_opaque_text_for_a_value_that_it_would_leave_out_or_raise_for():
+    """With ``opaque_text``, the module-attribute walk folds the text that the callback gives a value without a fingerprint.
+
+    Without the callback, the walk leaves out data without a fingerprint, such as a tuple that holds a numba type, and
+    it raises for an ``@intrinsic`` of the user's. The callback receives each such value in the order of the walk.
+    """
+    helpers = types.ModuleType("helpers")
+    helpers.T = (float32,)
+
+    @intrinsic
+    def g(typingctx, x):
+        def codegen(context, builder, sig, args):
+            return args[0]
+        return x(x), codegen
+
+    helpers.g = g
+    asked = []
+
+    def opaque_text(value):
+        asked.append(value)
+        return "<asked>"
+
+    namespace = {"helpers": helpers}
+    text = _fingerprint_module_attrs({"T", "g"}, namespace, set(), True, opaque_text)
+    assert text == ";module_attrs=[helpers.T=<asked>;helpers.g=<asked>]"
+    assert asked == [helpers.T, helpers.g]
+    assert _fingerprint_module_attrs({"T"}, namespace, set(), True) == ""
+    with pytest.raises(_Unfingerprintable):
+        _fingerprint_module_attrs({"g"}, namespace, set(), True)

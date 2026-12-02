@@ -6,8 +6,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- The alias of a `@proxy` function and of a `cres` function holds every value that the function reads through a module,
+  as in `helpers.op(x)`: a function, a ufunc, a class or a type as well as data. Before, the alias held only data and
+  jitted functions. The alias of a function that reads such an attribute of a module of your own therefore changes with
+  this release, and numbox repairs each cached caller of such a function once, with a `StaleProxyCacheWarning`. The
+  aliases of numbox's own bindings do not change.
+- numbox's part of numba's cache key holds the alias of the body of a `@proxy` function and of a `cres` function.
+  `explain_cache_key` returns it under `"alias"` for those functions.
+- The weaker fingerprint that `digest` computes for a callback that reads a value without a fingerprint holds the module
+  attributes that the callback reads. A SQLite aggregate, window or table-valued function whose callback reads a module
+  attribute and a value without a fingerprint therefore gets a new anchor with this release and compiles once more.
+
 ### Fixed
 
+- A jitted caller of a `@proxy` function ran the body of another `@proxy` function if the two bodies had one source and
+  differed only in a function, a ufunc, a class or a type that a module attribute held, as in `helpers.op(x)` with
+  `helpers.op` bound to `numpy.sin` for one body and to `numpy.cos` for the other. Both bodies computed one alias, and
+  numbox pointed the alias at the body that was decorated last. A body that calls an `@intrinsic` had the same defect
+  for any value that it read through a module, a number included.
+- A `@proxy` body or a `cres` function compiled with `cache=True` ran the code of another such function if the two had
+  one source and differed only in what a module attribute held. It also ran the code of an earlier run after the
+  attribute held another value. numba's cache key for the function holds neither the attribute nor the alias, so numba
+  loaded the code that it had cached first.
+- A SQLite aggregate, window or table-valued function kept running the code compiled before a change to a module
+  attribute that one of its callbacks read, if the callback also read a value without a fingerprint. A step callback
+  that reads its arguments with `_cast_int_to_void_p` is such a callback.
 - A cached caller kept calling the function that a global held when the caller's cache entry was written, after a later
   run bound the global to another `@proxy` function, `cres` function or `.as_func`. numba compiles the value of a global
   into the caller and leaves it out of the cache key, and the entry loaded in every run that still created the first

@@ -249,6 +249,33 @@ def test_invalidation_on_literal_edit(tmp_path):
     assert _run_driver(tmp_path, cache, 3) == 45       # New code returns 3 * 15 = 45; stale code would return 15.
 
 
+def test_invalidation_on_a_module_attribute_that_the_step_reads(tmp_path):
+    """A change of a module attribute that the step function reads compiles new code instead of loading the cached code.
+
+    The step function reads its arguments through ``_cast_int_to_void_p``, an ``@intrinsic``, so ``digest`` computes
+    the weaker fingerprint for it. The driver's file is the same in every run. Only ``udaf_config.MULT`` differs, which
+    an environment variable sets.
+    """
+    cache = tmp_path / "nbcache"
+    cache.mkdir()
+    (tmp_path / "udaf_config.py").write_text('import os\n\nMULT = int(os.environ["MULT"])\n')
+    script = tmp_path / "drv_attribute.py"
+    driver = _DRIVER.replace("{MULT}", "udaf_config.MULT")
+    script.write_text(driver.replace("import numpy as np", "import numpy as np\nimport udaf_config", 1))
+
+    def run(mult):
+        env = dict(os.environ, NUMBA_CACHE_DIR=str(cache), MULT=str(mult))
+        out = subprocess.run([sys.executable, str(script)], env=env, capture_output=True, text=True, timeout=600)
+        assert out.returncode == 0, out.stderr
+        return int([ln for ln in out.stdout.splitlines() if ln.startswith("RESULT")][0].split()[1])
+
+    assert run(1) == 15       # The step adds 1 * v, and the sum of 1 to 5 is 15.
+    n_cold = _count_nbc(cache)
+    assert run(1) == 15       # The second run loads the generated functions from the cache.
+    assert _count_nbc(cache) == n_cold, "a run with the same attribute value compiled the generated functions again"
+    assert run(3) == 45       # New code returns 3 * 15 = 45; stale code would return 15.
+
+
 def test_jit_options_cache_disabled_honored(tmp_path):
     """The generated functions compile under numbox's jit options.
 

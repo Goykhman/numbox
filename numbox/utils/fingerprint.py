@@ -15,9 +15,9 @@ compile the code without a cache, and ``@proxy`` and ``digest`` name the code wi
 With ``fold_named``, the walk also folds a function or a class that a module attribute holds. A function that numba
 compiles from the function's own content, such as a ``@register_jitable`` function, gets the text that ``_canon_value``
 gives it. A function or a class that numba compiles from an implementation of its own, such as ``numpy.sin``, gets the
-name that ``_named_value_text`` gives it. The callers that hash the text only into the name of cached code pass
-``fold_named``. ``@proxy`` and ``cres`` hash the text into an alias and do not pass it. ``_fingerprint_module_attrs``
-gives the reason.
+name that ``_named_value_text`` gives it. ``make_structref``, ``compile_kernel``, the work builder and ``digest`` pass
+``fold_named`` and hash the text into the name of cached code. ``@proxy`` and ``cres`` pass it and hash the text into
+an alias.
 
 ``_type_identity`` and ``_signature_identity`` return the texts for a numba type and a numba signature.
 """
@@ -32,7 +32,7 @@ from functools import lru_cache
 from importlib.machinery import ModuleSpec
 from inspect import CO_VARARGS, CO_VARKEYWORDS
 from types import BuiltinFunctionType, CodeType, FunctionType, MethodType, ModuleType
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
 
@@ -607,7 +607,8 @@ def _has_fingerprint(value: Any, seen: set[int]) -> bool:
 
 
 def _fingerprint_module_attrs(referenced: set[str], namespace: dict, seen: set[int],
-                              fold_named: bool | str = False) -> str:
+                              fold_named: bool | str = False,
+                              opaque_text: Optional[Callable[[Any], str]] = None) -> str:
     """Return the text for the module attributes that a function reads, such as ``cfg.SCALE``, or an empty string.
 
     ``_fingerprint_function`` folds the globals that a function reads, but not a value that it reads through a module,
@@ -677,14 +678,17 @@ def _fingerprint_module_attrs(referenced: set[str], namespace: dict, seen: set[i
     none with it, because one of its functions calls a helper without a fingerprint through a module. The function
     raises ``_Unfingerprintable`` for such data, as it does for an attribute that holds that function itself.
 
-    ``compile_kernel``, ``make_structref``, the work builder and ``digest`` pass ``fold_named``, because they hash the
-    text only into the name of cached code. The work builder also names the wrapper that it generates for a derive
-    after that text, so the alias of such a wrapper changes with that text. ``@proxy`` and ``cres`` hash the text of a
-    user's function into an alias and do not pass ``fold_named``. Two bodies that differ only in such an attribute
-    then compute one alias, and the rules for a shared alias apply to them. numbox reports a collision if the bodies
-    also differ in a value that it can compare, and it does not load a cached caller that holds either function as a
-    constant. If each body had an alias of its own, those rules would not apply. numba would then load code for one
-    body that it compiled for the other, because its key for that code holds neither the attribute nor the alias.
+    ``compile_kernel``, ``make_structref``, the work builder and ``digest`` pass ``fold_named`` and hash the text into
+    the name of cached code. The work builder also names the wrapper that it generates for a derive after that text,
+    so the alias of such a wrapper changes with that text. ``@proxy`` and ``cres`` pass ``fold_named`` as well and
+    hash the text of a user's function into an alias. Two bodies that differ only in such an attribute therefore have
+    an alias each. numba's key for the code of a body holds neither the attribute nor the alias. numbox adds the alias
+    to that key (see ``numbox.core.cache_key``), so numba does not load for one body the code that it compiled for
+    the other.
+
+    With ``opaque_text``, the function does not raise for a value without a fingerprint, and it does not leave out
+    data without one. It folds the text that ``opaque_text`` returns for such a value.
+    ``_fingerprint_function_best_effort`` passes a function that returns a placeholder for the value's type.
     """
     attrs: list[str] = []
     mods_seen: set[int] = set()
@@ -733,6 +737,9 @@ def _fingerprint_module_attrs(referenced: set[str], namespace: dict, seen: set[i
                 except (_Unfingerprintable, RecursionError):
                     canon = _named_value_text(value) if isinstance(value, (Dispatcher, _Intrinsic)) else None
                     if canon is None:
+                        if opaque_text is not None:
+                            attrs.append(f"{prefix}.{attr}={opaque_text(value)}")
+                            continue
                         if fold_named == _FOLD_NAMED_FOR_DIGEST and isinstance(value, _Intrinsic):
                             continue
                         raise
@@ -745,7 +752,12 @@ def _fingerprint_module_attrs(referenced: set[str], namespace: dict, seen: set[i
                 # standard library holds the same type under a name in every process, so the walk folds only a type
                 # that another module holds.
                 if type(holder) is not str or not _in_supplied_package(holder):
-                    attrs.append(f"{prefix}.{attr}={_held_type_text(value)}")
+                    try:
+                        attrs.append(f"{prefix}.{attr}={_held_type_text(value)}")
+                    except _Unfingerprintable:
+                        if opaque_text is None:
+                            raise
+                        attrs.append(f"{prefix}.{attr}={opaque_text(value)}")
                 continue
             if not (value is None or isinstance(value, _FROZEN_DATA_TYPES)
                     or isinstance(value, (Dispatcher, DUFunc))):
@@ -756,7 +768,11 @@ def _fingerprint_module_attrs(referenced: set[str], namespace: dict, seen: set[i
                 # Data without a fingerprint, such as a tuple that holds a numba type, is left out. Data that has one
                 # without fold_named holds a function that only fold_named leaves without a fingerprint, such as a
                 # dispatcher that calls a helper without one through a module. The walk raises for such data, as it
-                # does for an attribute that holds that function itself.
+                # does for an attribute that holds that function itself. With opaque_text, the walk folds the text
+                # that opaque_text gives either kind of data.
+                if opaque_text is not None:
+                    attrs.append(f"{prefix}.{attr}={opaque_text(value)}")
+                    continue
                 if fold_named and _has_fingerprint(value, seen):
                     raise
                 continue
@@ -942,15 +958,22 @@ def _is_user_intrinsic(value: Any) -> bool:
 
 
 def _fingerprint_function_best_effort(func: FunctionType, opaque: Optional[list] = None,
-                                      walked: Optional[dict] = None) -> str:
+                                      walked: Optional[dict] = None, fold_module_attrs: bool = False) -> str:
     """Return a fingerprint of ``func`` that never raises: a placeholder stands for each value without a fingerprint.
 
     ``_fingerprint_function`` raises at the first value without a fingerprint, so a body that only reads such a
     global, such as an ``@intrinsic``, has no fingerprint. This function substitutes ``<opaque:TypeName>`` for each
     such value. Bodies that differ in a constant, a closure value, a default or a global that has a fingerprint
     therefore still have different fingerprints. Every placeholder comes from a type name, never from an address, so
-    the result is the same in every process. Unlike ``_fingerprint_function``, it omits the module attributes that
-    the function reads, so a change to one does not change the result.
+    the result is the same in every process. Without ``fold_module_attrs``, the function omits the module attributes
+    that ``func`` reads, so a change to one does not change the result.
+
+    With ``fold_module_attrs``, the function folds the module attributes that ``func`` reads as
+    ``_fingerprint_function`` folds them with ``fold_named``. A module attribute whose value has no fingerprint gets a
+    placeholder and is appended to ``opaque``, as a global without a fingerprint is. For each value that ``func``
+    reads, the function then also tries the text that the value has with ``fold_named``. A helper that ``func`` calls
+    is therefore folded with the module attributes that the helper reads. ``@proxy``, ``cres`` and ``digest`` pass
+    ``fold_module_attrs``. ``make_structref`` and the work builder do not.
 
     ``@proxy`` names a body without a fingerprint with this function, and ``digest`` hashes such a function with it.
     ``make_structref`` and the work builder use it too, but they compile such code without a cache. Two different
@@ -994,12 +1017,16 @@ def _fingerprint_function_best_effort(func: FunctionType, opaque: Optional[list]
     def _canon(value: Any) -> str:
         if _is_user_intrinsic(value):
             return _canon_user_intrinsic(value)
-        try:
-            return _canon_value(value, seen) + _declared_types_best_effort(value)
-        except (_Unfingerprintable, RecursionError):
-            if opaque is not None:
-                opaque.append(value)
-            return f"<opaque:{type(value).__name__}>"
+        # With fold_module_attrs, the text of a value that has one with fold_named is tried first, so a helper that
+        # the function calls is folded with the module attributes that the helper reads.
+        for fold_named in ((True, False) if fold_module_attrs else (False,)):
+            try:
+                return _canon_value(value, seen, fold_named) + _declared_types_best_effort(value)
+            except (_Unfingerprintable, RecursionError):
+                continue
+        if opaque is not None:
+            opaque.append(value)
+        return f"<opaque:{type(value).__name__}>"
 
     def _canon_const(const: object) -> str:
         # A nested function, such as the codegen function of an @intrinsic, a lambda or a generator expression, is
@@ -1017,6 +1044,7 @@ def _fingerprint_function_best_effort(func: FunctionType, opaque: Optional[list]
 
     code = func.__code__
     cells = []
+    closure_vals = {}
     for name, cell in zip(code.co_freevars, func.__closure__ or ()):
         try:
             contents = cell.cell_contents
@@ -1024,20 +1052,32 @@ def _fingerprint_function_best_effort(func: FunctionType, opaque: Optional[list]
             cells.append(f"{name}=<empty-cell>")
             continue
         cells.append(f"{name}={_canon(contents)}")
+        closure_vals[name] = contents
     hashed_globals = [
         f"{name}={_canon(func.__globals__[name])}"
         for name in sorted(_loaded_global_names(code))
         if name in func.__globals__
     ]
+    module_attrs = ""
+    if fold_module_attrs:
+        # The module attributes that the function reads are folded as _fingerprint_function folds them with
+        # fold_named. An attribute whose value has no fingerprint gets the text that _canon gives it, a placeholder,
+        # and the value is appended to opaque, as a global without a fingerprint is.
+        referenced = _referenced_global_names(code)
+        namespace = {n: func.__globals__[n] for n in referenced if n in func.__globals__}
+        defaults = func.__defaults__ or ()
+        namespace.update(zip(code.co_varnames[code.co_argcount - len(defaults):code.co_argcount], defaults))
+        namespace.update(func.__kwdefaults__ or {})
+        namespace.update(closure_vals)
+        try:
+            module_attrs = _fingerprint_module_attrs(referenced, namespace, seen, True, _canon)
+        except (_Unfingerprintable, RecursionError):
+            module_attrs = ";module_attrs=<opaque>"
 
     def _kwdefaults_text() -> str:
         items = sorted((_canon(k), _canon(v)) for k, v in (func.__kwdefaults__ or {}).items())
         return "dict[" + ",".join(f"{k}:{v}" for k, v in items) + "]"
 
-    # Unlike _fingerprint_function, this walk does not call _fingerprint_module_attrs, so the module attributes that
-    # the function reads are not folded. If digest uses this fingerprint for the callback of a SQLite registration, the
-    # name of the registration's anchor does not change when such an attribute changes, and the registration loads the
-    # code compiled before the change.
     return (
         f"besteffort({func.__module__}:{func.__qualname__};{_canon_const(code)};"
         # Each default, a keyword-only one included, is folded on its own, so an @intrinsic bound as a default, as in
@@ -1045,7 +1085,7 @@ def _fingerprint_function_best_effort(func: FunctionType, opaque: Optional[list]
         # of the tuple and of the dict.
         f"defaults=tuple[{','.join(_canon(d) for d in func.__defaults__ or ())}];"
         f"kwdefaults={_kwdefaults_text()};"
-        f"closure=[{';'.join(cells)}];globals=[{';'.join(hashed_globals)}])"
+        f"closure=[{';'.join(cells)}];globals=[{';'.join(hashed_globals)}]{module_attrs})"
     )
 
 

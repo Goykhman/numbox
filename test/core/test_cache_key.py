@@ -766,6 +766,36 @@ def test_a_function_passed_through_proxy_is_keyed_and_so_is_its_wrapper(monkeypa
     assert explain_cache_key(wrapper.as_func)["flags"].startswith("kind=njit;")
 
 
+def _quartered(x):
+    return x / 4.0
+
+
+def _quartered_by_cres(x):
+    return x / 4.0
+
+
+def test_the_key_of_a_proxied_body_and_of_a_cres_function_holds_the_alias():
+    """numbox's part of the key holds the alias of a ``@proxy`` body and of a ``cres`` function.
+
+    numba's key holds a function's bytecode and closure, which are equal for two functions that differ only in a value
+    that they read through a module. The alias holds that value, so each function has a cache entry of its own. The
+    wrapper of a ``@proxy`` function and a ``numbox_njit`` function have no alias, and their key has no fourth item.
+    """
+    wrapper = proxy(numba.float64(numba.float64), jit_options={"cache": True})(_quartered)
+    explained = explain_cache_key(wrapper.as_func)
+    assert explained["alias"] == wrapper._numbox_proxy_alias
+    cache = wrapper.as_func._numbox_dispatcher._cache
+    assert cache_key._key_part(cache._numbox_keyed, cache._numbox_alias)[3] == explained["alias"]
+
+    value = highlevel.cres(numba.float64(numba.float64), cache=True)(_quartered_by_cres)
+    assert explain_cache_key(value)["alias"] + "_jit" == value._numbox_jit_alias
+
+    assert "alias" not in explain_cache_key(wrapper)
+    plain = numbox_njit(cache=True)(_plain)
+    assert "alias" not in explain_cache_key(plain)
+    assert len(cache_key._key_part(plain._cache._numbox_keyed, plain._cache._numbox_alias)) == 3
+
+
 def test_the_builders_kernel_names_fold_the_keyed_settings(monkeypatch):
     before, _ = builder._kernel_fingerprint("body", [], [], {"cache": True})
     monkeypatch.setattr(numba_config, "BOUNDSCHECK", 1)

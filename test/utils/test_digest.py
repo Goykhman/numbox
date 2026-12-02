@@ -4,15 +4,16 @@ The tests check that the digest has 16 digits and is the same for the same input
 subject, with a function that differs in a literal and in its name, and with numbox's default jit options. It also
 changes with the options of a dispatcher or a ``@vectorize`` function. A callable without code is hashed as a
 cloudpickle that holds its state. A function that reads a value without a fingerprint is hashed with the best-effort
-fingerprint, which still folds closure values. A body that reads a dtype object as a global has a full fingerprint,
-which folds the data that a module attribute holds. All the digests are compared within one process.
+fingerprint, which still folds closure values and module attributes. A body that reads a dtype object as a global has
+a full fingerprint, which folds the data that a module attribute holds. All the digests are compared within one
+process.
 """
 import functools
 
 from numba import njit, vectorize
 
 from numbox.utils.digest import digest
-from test.auxiliary_utils import collect_and_run_tests
+from test.auxiliary_utils import collect_and_run_tests, open_libm
 
 
 def test_digest_is_deterministic():
@@ -298,6 +299,73 @@ def test_digest_changes_with_a_jitted_function_in_a_tuple_that_calls_a_helper_wi
         helpers.OPS = (njit(lambda x, factor=factor: factor * low.raw(x)),)
         digests.append(digest("subject", [callback]))
     assert digests[0] != digests[1]
+
+
+def test_digest_of_a_callback_without_a_fingerprint_varies_with_what_a_module_attribute_holds():
+    """The digest of a callback that reads a value without a fingerprint changes with a module attribute that it reads.
+
+    A SQLite step callback usually calls numbox's ``_cast_int_to_void_p``, an ``@intrinsic``, to read its arguments, so
+    ``digest`` computes the weaker fingerprint for it. The attribute holds a number, a ufunc or a ``@register_jitable``
+    function. With one digest for both values, a SQLite registration in the next process would load the code that was
+    compiled for the first.
+    """
+    import types
+
+    import numpy as np
+    from numba.extending import register_jitable
+
+    from numbox.utils.lowlevel import _cast_int_to_void_p
+
+    helpers = types.ModuleType("helpers")
+
+    def callback(argv_pp):
+        _cast_int_to_void_p(argv_pp)
+        return helpers.op(helpers.SCALE)
+
+    double, triple = register_jitable(lambda x: 2.0 * x), register_jitable(lambda x: 3.0 * x)
+    pairs = {
+        "a number": ((np.sin, 2.0), (np.sin, 3.0)),
+        "a ufunc": ((np.sin, 2.0), (np.cos, 2.0)),
+        "a jitable function": ((double, 2.0), (triple, 2.0)),
+    }
+    for fn in (callback, njit(callback)):
+        for kind, values in pairs.items():
+            digests = []
+            for op, scale in values:
+                helpers.op, helpers.SCALE = op, scale
+                digests.append(digest("subject", [fn]))
+            assert digests[0] != digests[1], f"the digest did not change with {kind} that a module attribute holds"
+
+
+def test_digest_of_a_callback_without_a_fingerprint_keeps_an_attribute_value_without_one_out():
+    """The digest of such a callback does not change with a module attribute whose value has no fingerprint.
+
+    The weaker fingerprint puts the name of the value's type in place of the value, as it does for a global. The two
+    values here are ctypes pointers built from two raw addresses, and no text that is the same in every process
+    separates them. The utils page tells the user to delete the registration's anchor after such a change.
+    """
+    import ctypes
+    import types
+
+    import pytest
+
+    from numbox.utils.lowlevel import _cast_int_to_void_p
+
+    libm = open_libm()
+    if libm is None:
+        pytest.skip("No math library discoverable to take two distinct symbol addresses from")
+    proto = ctypes.CFUNCTYPE(ctypes.c_double, ctypes.c_double)
+    helpers = types.ModuleType("helpers")
+
+    def callback(argv_pp):
+        _cast_int_to_void_p(argv_pp)
+        return helpers.fp(1.0)
+
+    digests = []
+    for symbol in (libm.floor, libm.ceil):
+        helpers.fp = proto(ctypes.cast(symbol, ctypes.c_void_p).value)
+        digests.append(digest("subject", [callback]))
+    assert digests[0] == digests[1]
 
 
 if __name__ == '__main__':

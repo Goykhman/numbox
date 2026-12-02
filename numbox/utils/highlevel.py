@@ -104,7 +104,8 @@ def cres(sig, **kwargs):
         raise ValueError(f"Expected a single signature, found {sig} of type {type(sig)}")
 
     def _(func):
-        with _keyed(func):
+        alias = _stable_cfunc_alias(func, sig, kwargs)
+        with _keyed(func, alias):
             func_jit = njit(sig, **kwargs)(func)
         sigs = func_jit.nopython_signatures
         assert len(sigs) == 1, f"Ambiguous signature, {sigs}"
@@ -120,7 +121,7 @@ def cres(sig, **kwargs):
         # function. The constant lowering in numbox.utils.derive_wap declares that name. A cached caller that reads the
         # wrapper as a constant therefore imports a name that the cache check of numbox.core.proxy.proxy can test, and
         # importing that module installs the check.
-        wrapper._numbox_jit_alias = _claim_jit_alias(_stable_cfunc_alias(func, sig, kwargs), wrapper.jit_address)
+        wrapper._numbox_jit_alias = _claim_jit_alias(alias, wrapper.jit_address)
         return wrapper
     return _
 

@@ -128,7 +128,8 @@ numba's CUDA decorators, so the functions they compile are cached under numba's 
 What the key holds
 ++++++++++++++++++
 
-numbox appends its part to numba's key and changes nothing else in the key. The part holds three items.
+numbox appends its part to numba's key and changes nothing else in the key. The part holds three items, and a fourth
+for the body of a ``@proxy`` function and for a ``cres`` function.
 
 The first is numbox's version. numba compiles numbox's ``@overload`` and ``@intrinsic`` code into each function that
 calls that code, while numba's key covers only the caller's own bytecode. With the version in the key, a keyed caller
@@ -145,6 +146,13 @@ The callee's key holds the values that the callee used, so numba saves the code 
 The third is the settings that change the emitted code and that numba's own key leaves out. The key holds each with
 its value in ``numba.config``, the module where numba keeps the current value of every setting. numbox reads the
 values when numba looks the function up in its cache, and again when numba saves the compiled code.
+
+The fourth is the alias of the body of a ``@proxy`` function or of a ``cres`` function, the name under which jitted
+callers reach the compiled code (:ref:`the proxy page <proxy_caching>` describes it). numba's key holds a function's
+bytecode and closure, and it leaves out a value that the function reads through a module, as in ``helpers.op(x)``.
+numba compiles that value into the function. Two functions with one source that differ only in such a value have the
+same key under numba, and the second would load the code that numba cached for the first. The alias holds the value, so
+each of the two has a cache entry of its own. No other keyed function has this item.
 
 Which settings the key holds
 ----------------------------
@@ -176,8 +184,9 @@ when it is called from Python. A caller in jitted code can pass the function oth
 key holds`_, and those are not shown.
 
 The result is a dict with three entries: ``"numbox"`` holds numbox's version, ``"flags"`` holds the jit options as one
-string of ``name=value`` items, and ``"settings"`` maps each setting in the key to its value as text. The following
-example is saved as ``show_key.py``:
+string of ``name=value`` items, and ``"settings"`` maps each setting in the key to its value as text. For a ``cres``
+function and for a proxied function's ``.as_func``, a fourth entry, ``"alias"``, holds the function's alias. The
+following example is saved as ``show_key.py``:
 
 .. code-block:: python
 
