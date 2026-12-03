@@ -20,12 +20,11 @@ from numba.extending import overload, overload_method
 from textwrap import dedent, indent
 from typing import Callable, Iterable, Optional
 
-from numbox.core.cache_key import _keyed
 from numbox.core.configurations import jit_options as jit_options_
-from numbox.core.proxy.proxy import _claim_jit_alias, _stable_cfunc_alias
+from numbox.core.proxy.proxy import _claim_jit_alias, _compile_body, _stable_cfunc_alias
 from numbox.utils.derive_wap import DeriveWAP
 from numbox.utils.fingerprint import (
-    _Unfingerprintable, _canon_value, _fingerprint_function, _fingerprint_function_best_effort,
+    _Unfingerprintable, _attribute_paths, _canon_value, _fingerprint_function, _fingerprint_function_best_effort,
     _fingerprint_module_attrs, _loaded_global_names, _referenced_global_names, _type_identity,
 )
 from numbox.utils.preprocessing import _anchored_or_uncached, _structref_anchor_path, bounded_stem
@@ -73,7 +72,8 @@ def _method_identity(method, user_ns) -> tuple[str, bool]:
         # method that reads no attribute of such a module adds no part, and its text is the one it had before.
         through_ns = {name: user_ns[name] for name in read if method.__globals__.get(name) is not user_ns[name]}
         try:
-            ns_attrs = _fingerprint_module_attrs(_referenced_global_names(method.__code__), through_ns, set(), True)
+            ns_attrs = _fingerprint_module_attrs(_referenced_global_names(method.__code__), through_ns, set(), True,
+                                                 paths=_attribute_paths(method.__code__))
         except (_Unfingerprintable, RecursionError):
             ns_attrs = ";module_attrs=<opaque>"
             cacheable = False
@@ -91,22 +91,24 @@ def cres(sig, **kwargs):
     argument loads from the cache in the next process. An exception raised in its body propagates to a jitted caller,
     as :mod:`numbox.utils.derive_wap` explains.
 
-    numbox registers the compiled function's numba entry point under a name that is the same in every process. The
-    name is made from the alias that :func:`~numbox.core.proxy.proxy.proxy` computes for a function. A cached jitted
-    function that reads the result as a constant, such as a module-level global, refers to that name. After an edit to
-    the decorated function, numbox discards the cache entry of such a caller with a
+    numbox registers the compiled function's numba entry point under a name that is the same in every process. The name
+    is made from the alias that :func:`~numbox.core.proxy.proxy.proxy` computes for a function. A cached jitted function
+    that reads the result as a constant, such as a module-level global, refers to that name. After an edit to the
+    decorated function, numbox discards the cache entry of such a caller with a
     :class:`~numbox.core.proxy.proxy.StaleProxyCacheWarning`, and numba compiles the caller again. If a second function
     in the process computes the same alias, numbox registers it under a name of its own, so each caller runs the
     function that it holds. numbox then discards the cache entry of every caller that holds either function as a
-    constant, in each process where both exist.
+    constant, in each process where both exist. The two functions can differ in a value that the alias leaves out and
+    that a global or a module attribute holds. numbox then also compiles the second without numba's cache, because numba
+    would otherwise load the code of the first for it.
     """
     if not isinstance(sig, Signature):
         raise ValueError(f"Expected a single signature, found {sig} of type {type(sig)}")
 
     def _(func):
-        alias = _stable_cfunc_alias(func, sig, kwargs)
-        with _keyed(func, alias):
-            func_jit = njit(sig, **kwargs)(func)
+        opaque = []
+        alias = _stable_cfunc_alias(func, sig, kwargs, opaque)
+        func_jit = _compile_body(func, sig, kwargs, alias, opaque)
         sigs = func_jit.nopython_signatures
         assert len(sigs) == 1, f"Ambiguous signature, {sigs}"
         func_cres = func_jit.get_compile_result(sigs[0])

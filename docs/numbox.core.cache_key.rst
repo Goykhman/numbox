@@ -123,13 +123,16 @@ compile again; with numba's key only, they would load the old code.
 
 Of your functions, only the ones that ``numbox_njit`` and ``numbox_cfunc`` return are keyed. A ``numba.njit`` of the
 same Python function is cached under numba's key alone. numbox has no counterpart of ``@vectorize``, ``@guvectorize`` or
-numba's CUDA decorators, so the functions they compile are cached under numba's key as well.
+numba's CUDA decorators, so the functions they compile are cached under numba's key as well. numbox adds two items to
+the key of a function that is not keyed while the function can reach a numbox function, which
+`The mark for a function that reaches a numbox function`_ describes.
 
 What the key holds
 ++++++++++++++++++
 
-numbox appends its part to numba's key and changes nothing else in the key. The part holds three items, and a fourth
-for the body of a ``@proxy`` function and for a ``cres`` function.
+numbox appends its part to numba's key. The part holds three items, and a fourth for the body of a ``@proxy`` function
+and for a ``cres`` function. Apart from `the mark for a function that reaches a numbox function`_, numbox changes
+nothing else in the key.
 
 The first is numbox's version. numba compiles numbox's ``@overload`` and ``@intrinsic`` code into each function that
 calls that code, while numba's key covers only the caller's own bytecode. With the version in the key, a keyed caller
@@ -149,10 +152,17 @@ values when numba looks the function up in its cache, and again when numba saves
 
 The fourth is the alias of the body of a ``@proxy`` function or of a ``cres`` function, the name under which jitted
 callers reach the compiled code (:ref:`the proxy page <proxy_caching>` describes it). numba's key holds a function's
-bytecode and closure, and it leaves out a value that the function reads through a module, as in ``helpers.op(x)``.
-numba compiles that value into the function. Two functions with one source that differ only in such a value have the
-same key under numba, and the second would load the code that numba cached for the first. The alias holds the value, so
-each of the two has a cache entry of its own. No other keyed function has this item.
+bytecode and closure, and it leaves out a value that the function reads through a module, as in ``helpers.op(x)``. numba
+compiles that value into the function. Two functions with one source that differ only in such a value have the same key
+under numba, and the second would load the code that numba cached for the first. The alias holds the value, so each of
+the two has a cache entry of its own.
+
+The key of the wrapper that numbox generates around a ``@proxy`` function holds the name through which the wrapper calls
+the body. That name is the alias, except after :ref:`an alias collision <proxy_alias_collision>`. numba's key holds the
+wrapper's bytecode, and the bytecode does not hold the name. Without the name in the key, a wrapper would load an entry
+that calls another body whenever a function of the process has registered that body's name. One file can be in a process
+under two module names, as a main script that the process also imports. Its two copies of a function then have two
+aliases, and numba keeps one cache index for the wrappers of both. No other keyed function has this item.
 
 Which settings the key holds
 ----------------------------
@@ -172,6 +182,34 @@ where numba stores the cache, not what the cache contains. The rest change no em
 ``NUMBA_THREADING_LAYER`` among them: a parallel function cached under one thread count loads under another and returns
 the same result. Between them, the two lists name every ``NUMBA_*`` setting that numba 0.63 to 0.68 reads.
 
+.. _cache_key_mark:
+
+The mark for a function that reaches a numbox function
+------------------------------------------------------
+
+numbox adds two more items to the end of a key, and it does so for every function that numba caches in the process,
+keyed or not. The last item is a mark, the same text for every function. The item before it is the name of the
+function's module. A function's key has both while the function can reach a numbox function: a ``@proxy`` function that
+its code calls, or a ``cres`` function or an ``.as_func`` that it holds as a constant. numbox decides this each time it
+computes the key: when numba looks the function up in its cache, and again when numba saves the compiled code.
+
+numba's key leaves out the value of a global, as `What the key leaves out`_ explains. Without the mark, an entry that
+was written while a global held an ``@njit`` function would load in a run in which the global holds a numbox function,
+and the caller would call the ``@njit`` function. With the mark, the entries of the two cases are cached under different
+keys. The proxy page lists where numbox looks for the functions, and shows what numbox reports in the first run after
+the mark changes, under :ref:`If a global holds another function in a later run <proxy_rebound_global>`.
+
+The name of the module keeps apart the entries of a file that one program runs as its main script and another program
+imports as a module. The alias of a numbox function holds the name of the function's module, so the two programs
+compute different aliases for the functions of the file. The entry that one program wrote therefore calls functions
+that the other does not create. With the name in the key, each program finds the entry that it wrote. Python names
+the main script ``__main__``. A worker process that ``multiprocessing`` starts with ``spawn`` imports the script as
+``__mp_main__``, and numbox uses ``__main__`` for it too, so a program and its workers share their entries.
+
+The key of a function that this page describes as cached under numba's key alone can still end with the mark. A
+process that has not imported numbox computes no mark. It therefore finds no entry with the mark, so it does not load
+code that calls a numbox function, which it could not call.
+
 Reading the key
 +++++++++++++++
 
@@ -185,8 +223,9 @@ key holds`_, and those are not shown.
 
 The result is a dict with three entries: ``"numbox"`` holds numbox's version, ``"flags"`` holds the jit options as one
 string of ``name=value`` items, and ``"settings"`` maps each setting in the key to its value as text. For a ``cres``
-function and for a proxied function's ``.as_func``, a fourth entry, ``"alias"``, holds the function's alias. The
-following example is saved as ``show_key.py``:
+function, a proxied function and a proxied function's ``.as_func``, a fourth entry, ``"alias"``, holds the function's
+alias. The entry ``"holds_numbox_function"`` is ``True`` for a function whose key ends with `the mark for a function
+that reaches a numbox function`_. The following example is saved as ``show_key.py``:
 
 .. code-block:: python
 

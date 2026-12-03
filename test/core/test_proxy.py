@@ -8,6 +8,7 @@ alias and warns. Other tests cover the stub and the trap of an absent C symbol, 
 exceptions raised in a body, and ``open_libm``, the helper that opens the math library. The repair of stale cached
 callers is tested in ``test_proxy_cache_stale.py``.
 """
+import collections
 import importlib
 import math
 import os
@@ -675,13 +676,13 @@ def test_two_threads_that_decorate_two_functions_of_one_name_give_the_template_n
     monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
     barrier = threading.Barrier(2, timeout=60)
-    real_njit = proxy_module.numbox_njit
+    real_njit_wrapper = proxy_module._njit_wrapper
 
-    def njit_after_both_threads_decided(*args, **kwargs):
+    def njit_wrapper_after_both_threads_decided(*args, **kwargs):
         barrier.wait()
-        return real_njit(*args, **kwargs)
+        return real_njit_wrapper(*args, **kwargs)
 
-    monkeypatch.setattr(proxy_module, "numbox_njit", njit_after_both_threads_decided)
+    monkeypatch.setattr(proxy_module, "_njit_wrapper", njit_wrapper_after_both_threads_decided)
     wrappers, errors = [], []
 
     def decorate(func):
@@ -1238,11 +1239,16 @@ def test_bodies_the_fingerprint_cannot_separate_are_detected_rather_than_rebound
 def _module_attribute_pair(kind):
     """Return two values for one module attribute, the argument of a call, and the two results that the bodies must give.
 
-    ``kind`` selects what the attribute holds: a ufunc, a ``@register_jitable`` function or a number. The bodies of the
-    tests below call the attribute for the first two kinds and multiply by it for the third.
+    ``kind`` selects what the attribute holds: a ufunc, a ``@register_jitable`` function, an enum class or a number.
+    The bodies of the tests below call the attribute for the first two kinds. They multiply by the member ``A`` of an
+    enum class, and by a number. The two enum classes have one name, so only the value of the member separates them.
     """
+    import enum
+
     from numba.extending import register_jitable
 
+    if kind == "enum":
+        return enum.IntEnum("Scale", {"A": 2}), enum.IntEnum("Scale", {"A": 3}), 1.0, (2.0, 3.0)
     if kind == "ufunc":
         return np.floor, np.ceil, 2.5, (2.0, 3.0)
     if kind == "jitable":
@@ -1250,7 +1256,7 @@ def _module_attribute_pair(kind):
     return 2.0, 3.0, 1.0, (2.0, 3.0)
 
 
-@pytest.mark.parametrize("kind", ["ufunc", "jitable", "data"])
+@pytest.mark.parametrize("kind", ["ufunc", "jitable", "data", "enum"])
 @pytest.mark.parametrize("walk", ["strict", "best-effort"])
 def test_bodies_that_differ_in_a_module_attribute_get_an_alias_each(kind, walk):
     """Two bodies with one source that read different values through a module get two aliases, and each caller its own.
@@ -1280,6 +1286,15 @@ def test_bodies_that_differ_in_a_module_attribute_get_an_alias_each(kind, walk):
             def body(x):
                 monotonic_ns()
                 return helpers.op * x
+        elif kind == "enum" and walk == "strict":
+            @proxy(float64(float64))
+            def body(x):
+                return helpers.op.A.value * x
+        elif kind == "enum":
+            @proxy(float64(float64))
+            def body(x):
+                monotonic_ns()
+                return helpers.op.A.value * x
         elif walk == "strict":
             @proxy(float64(float64))
             def body(x):
@@ -1309,7 +1324,7 @@ def test_bodies_that_differ_in_a_module_attribute_get_an_alias_each(kind, walk):
     assert (call_first(at), call_second(at)) == wanted, "a jitted caller ran the body of the other function"
 
 
-@pytest.mark.parametrize("kind", ["ufunc", "jitable", "data"])
+@pytest.mark.parametrize("kind", ["ufunc", "jitable", "data", "enum"])
 def test_cres_functions_that_differ_in_a_module_attribute_get_a_name_each(kind):
     """Two ``cres`` functions with one source that read different values through a module do not share an alias.
 
@@ -1330,6 +1345,10 @@ def test_cres_functions_that_differ_in_a_module_attribute_get_a_name_each(kind):
             @cres(float64(float64))
             def body(x):
                 return helpers.op * x
+        elif kind == "enum":
+            @cres(float64(float64))
+            def body(x):
+                return helpers.op.A.value * x
         else:
             @cres(float64(float64))
             def body(x):
@@ -1395,6 +1414,309 @@ def test_bodies_that_differ_in_a_module_attribute_without_a_fingerprint_are_dete
         return second(x)
 
     assert (call_first(2.5), call_second(2.5)) == (2.0, 3.0), "a jitted caller ran the body of the other function"
+
+
+def test_bodies_that_differ_in_a_class_that_a_module_attribute_holds_are_detected():
+    """Two bodies that differ only in a class of the user's own that ``helpers.K`` holds each run their own code.
+
+    The alias leaves out the class, so both bodies compute one alias. numbox compares the two classes, publishes the
+    second body under a name of its own and warns with ``AliasCollisionWarning``. The callers are compiled after both
+    bodies exist. If numbox took the two bodies for one, it would register the second under the shared alias, and the
+    caller of the first would run the second.
+    """
+    import types
+
+    from numbox.core.proxy.proxy import AliasCollisionWarning, _ABSENT_ALIASES
+
+    helpers = types.ModuleType("helpers")
+    left = collections.namedtuple("Left", ["first", "second"])
+    right = collections.namedtuple("Right", ["second", "first"])
+
+    def make(shape):
+        helpers.K = shape
+
+        @proxy(float64(float64))
+        def body(x):
+            return helpers.K(x, x + 1.0).first
+        return body
+
+    first = make(left)
+    with pytest.warns(AliasCollisionWarning):
+        second = make(right)
+    assert first._numbox_proxy_alias != second._numbox_proxy_alias
+    assert first._numbox_proxy_alias in _ABSENT_ALIASES, "the shared name still identifies a body"
+
+    @njit(float64(float64))
+    def call_first(x):
+        return first(x)
+
+    @njit(float64(float64))
+    def call_second(x):
+        return second(x)
+
+    assert (call_first(0.0), call_second(0.0)) == (0.0, 1.0), "a jitted caller ran the body of the other function"
+    assert (first(0.0), second(0.0)) == (0.0, 1.0)
+
+
+def test_bodies_whose_helpers_differ_in_a_class_that_a_module_attribute_holds_are_detected():
+    """Two bodies that each call a helper of their own run their own code when only ``helpers.K`` differs.
+
+    Each helper reads the class of the user's own that ``helpers.K`` holds while its body is compiled. The alias holds
+    the text of a helper without the class, so both bodies compute one alias. numbox compares the classes that the two
+    helpers read, publishes the second body under a name of its own and warns with ``AliasCollisionWarning``. The
+    callers are compiled after both bodies exist.
+    """
+    import types
+
+    from numba.extending import register_jitable
+
+    from numbox.core.proxy.proxy import AliasCollisionWarning
+
+    helpers = types.ModuleType("helpers")
+    left = collections.namedtuple("Left", ["first", "second"])
+    right = collections.namedtuple("Right", ["second", "first"])
+
+    def make(shape):
+        helpers.K = shape
+
+        @register_jitable
+        def helper(x):
+            return helpers.K(x, x + 1.0).first
+
+        @proxy(float64(float64))
+        def body(x):
+            return helper(x)
+        return body
+
+    first = make(left)
+    with pytest.warns(AliasCollisionWarning):
+        second = make(right)
+    assert first._numbox_proxy_alias != second._numbox_proxy_alias
+
+    @njit(float64(float64))
+    def call_first(x):
+        return first(x)
+
+    @njit(float64(float64))
+    def call_second(x):
+        return second(x)
+
+    assert (call_first(0.0), call_second(0.0)) == (0.0, 1.0), "a jitted caller ran the body of the other function"
+    assert (first(0.0), second(0.0)) == (0.0, 1.0)
+
+
+@pytest.mark.parametrize("decorator", [
+    "njit", "register_jitable", "register_jitable with locals", "njit with a pipeline class"])
+def test_bodies_whose_helpers_have_the_same_code_and_read_the_same_class_are_one_body(decorator):
+    """Two bodies that each call a helper of their own are one body if the helpers have the same code and class.
+
+    A module reload creates the helper of a body again, with the same code. numbox compares the class that the two
+    helpers read, and not the helpers. It therefore takes the second body for the first registered again: the alias
+    stays, and numbox does not warn of a collision. The helper is a jitted function, a ``@register_jitable`` function, a
+    ``@register_jitable`` function with ``locals``, or a jitted function that compiles with a ``pipeline_class`` of its
+    own.
+    """
+    import types
+
+    from numba import float32
+    from numba.core.compiler import Compiler
+    from numba.extending import register_jitable
+
+    from numbox.core.proxy.proxy import AliasCollisionWarning
+
+    helpers = types.ModuleType("helpers")
+    helpers.K = collections.namedtuple("Pair", ["first", "second"])
+    decorate = {"njit": njit, "register_jitable": register_jitable,
+                "register_jitable with locals": lambda function: register_jitable(locals={"t": float32})(function),
+                "njit with a pipeline class": njit(pipeline_class=type("Own", (Compiler,), {}))}[decorator]
+
+    def make():
+        @decorate
+        def helper(x):
+            return helpers.K(x, x + 1.0).second
+
+        @proxy(float64(float64))
+        def body(x):
+            return helper(x)
+        return body
+
+    first = make()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", AliasCollisionWarning)
+        second = make()
+    assert first._numbox_proxy_alias == second._numbox_proxy_alias
+    assert (first(0.0), second(0.0)) == (1.0, 1.0)
+
+
+@pytest.mark.parametrize("case", [
+    "a second helper over one function", "a cres helper without a fingerprint", "a cres helper", "a named tuple",
+    "a vectorize helper without a fingerprint", "a vectorize helper"])
+def test_bodies_that_differ_only_in_how_a_helper_was_compiled_or_in_the_fields_of_a_named_tuple_have_two_aliases(case):
+    """Two bodies with one source have an alias each if numba compiles them to different code for one of these reasons.
+
+    With ``a second helper over one function``, each body calls two jitted helpers over one Python function. The second
+    helper was declared with ``float32(float32)`` for one body and with ``float64(float64)`` for the other. With ``a
+    cres helper``, the ``cres`` helper of one body was compiled with ``locals`` that declare a variable as a
+    ``float32``. With ``a vectorize helper``, each body calls ``reduce`` of a ``@vectorize`` function. The function of
+    one body has the identity 1, which numba uses as the initial value of the sum. The helper builds a named tuple in
+    the two cases ``without a fingerprint``, so the walk for the alias enters it. With ``a named tuple``, each body
+    reads the field ``a`` of a named tuple. The two classes have the same name and a different order of the fields.
+
+    numbox does not warn of a collision, and a jitted caller of the first body that numba compiles after the second
+    body exists runs the first body.
+    """
+    from numba import float32, vectorize
+    from numba.core.errors import NumbaExperimentalFeatureWarning
+
+    from numbox.core.proxy.proxy import AliasCollisionWarning
+    from numbox.utils.highlevel import cres
+
+    pair = collections.namedtuple("Pair", ["a", "b"])
+
+    def adds_through_a_tuple(a, b):
+        return pair(a, b).a + b
+
+    def adds(a, b):
+        return a + b
+
+    def totals(ufunc):
+        @proxy(float64(float64))
+        def body(x):
+            return ufunc.reduce(np.full(2, x))
+        return body
+
+    def builds_a_tuple(x):
+        t = x
+        return pair(t, x).a
+
+    def plain(x):
+        t = x
+        return t + 0.0
+
+    def calls(*helpers):
+        first, last = helpers[0], helpers[-1]
+
+        @proxy(float64(float64))
+        def body(x):
+            return 0.0 * first(x) + last(x)
+        return body
+
+    def reads(cfg):
+        @proxy(float64(float64))
+        def body(x):
+            return cfg.a + x
+        return body
+
+    narrowed, x = float(np.float32(0.1)), 0.1
+    if case == "a second helper over one function":
+        makers = [lambda: calls(njit(builds_a_tuple), njit(float32(float32))(builds_a_tuple)),
+                  lambda: calls(njit(builds_a_tuple), njit(float64(float64))(builds_a_tuple))]
+        wanted = (narrowed, x)
+    elif case == "a named tuple":
+        makers = [lambda: reads(pair(1.0, 2.0)), lambda: reads(collections.namedtuple("Pair", ["b", "a"])(1.0, 2.0))]
+        wanted = (1.0 + x, 2.0 + x)
+    elif case.startswith("a vectorize helper"):
+        scalar = adds if case == "a vectorize helper" else adds_through_a_tuple
+        makers = [lambda: totals(vectorize(identity=1)(scalar)), lambda: totals(vectorize(scalar))]
+        wanted = (1.0 + x + x, x + x)
+    else:
+        step = plain if case == "a cres helper" else builds_a_tuple
+        makers = [lambda: calls(cres(float64(float64), locals={"t": float32})(step)),
+                  lambda: calls(cres(float64(float64))(step)),
+                  lambda: calls(cres(float64(float64), error_model="numpy")(step))]
+        wanted = (narrowed, x, x)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", AliasCollisionWarning)
+        warnings.simplefilter("ignore", NumbaExperimentalFeatureWarning)
+        bodies = [make() for make in makers]
+    assert len({body._numbox_proxy_alias for body in bodies}) == len(bodies)
+
+    first_body = bodies[0]
+
+    @njit(float64(float64))
+    def caller_of_the_first(x):
+        return first_body(x)
+
+    assert (caller_of_the_first(x),) + tuple(body(x) for body in bodies[1:]) == wanted
+
+
+@pytest.mark.parametrize("registered_with", [
+    "options", "options and a fingerprint", "locals", "locals and a fingerprint", "an overload"])
+def test_bodies_whose_plain_helpers_were_registered_differently_get_a_name_each(registered_with):
+    """Each of two bodies runs its own plain helper if numba compiles the two helpers of the same code differently.
+
+    With ``options``, one helper is registered with ``register_jitable(error_model="numpy")``, so ``1.0 / 0.0`` is
+    ``inf`` there. The alias holds the options, so the bodies have an alias each and numbox does not warn. The helper
+    reads a named tuple class and has no fingerprint, so numbox walks it. The helper of the case ``options and a
+    fingerprint`` reads no class. With ``locals``, one helper is registered with ``locals`` that declare the variable
+    ``t`` as a ``float32``, so ``t - x`` is 0.0 there. With ``an overload``, the helpers are stubs that read the class,
+    and ``@overload`` gives them two implementations. No text describes an implementation, so the two bodies compute one
+    alias, and numbox compares the two helpers. It publishes the second body under a name of its own and warns with
+    ``AliasCollisionWarning``. A jitted caller of the first body that numba compiles after the second body exists runs
+    the first body.
+    """
+    from numba import float32
+    from numba.extending import overload, register_jitable
+
+    from numbox.core.proxy.proxy import AliasCollisionWarning
+
+    pair = collections.namedtuple("Pair", ["a", "b"])
+
+    def make(first):
+        if registered_with == "options":
+            def helper(x):
+                return 1.0 / pair(x, x).a
+            register_jitable(error_model="numpy")(helper) if first else register_jitable(helper)
+        elif registered_with == "options and a fingerprint":
+            def helper(x):
+                return 1.0 / x
+            register_jitable(error_model="numpy")(helper) if first else register_jitable(helper)
+        elif registered_with == "locals":
+            def helper(x):
+                t = pair(x, x).a + 1e-9
+                return t - x
+            register_jitable(locals={"t": float32})(helper) if first else register_jitable(helper)
+        elif registered_with == "locals and a fingerprint":
+            def helper(x):
+                t = x + 1e-9
+                return t - x
+            register_jitable(locals={"t": float32})(helper) if first else register_jitable(helper)
+        else:
+            def helper(x):
+                return pair(x, x).a
+
+            @overload(helper)
+            def implementation(x):
+                if first:
+                    return lambda x: x + 100.0
+                return lambda x: x + 200.0
+
+        @proxy(float64(float64))
+        def body(x):
+            return helper(x)
+        return body
+
+    first_body = make(True)
+    if registered_with != "an overload":
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", AliasCollisionWarning)
+            second_body = make(False)
+    else:
+        with pytest.warns(AliasCollisionWarning):
+            second_body = make(False)
+    assert first_body._numbox_proxy_alias != second_body._numbox_proxy_alias
+
+    @njit(float64(float64))
+    def caller_of_the_first(x):
+        return first_body(x)
+
+    if registered_with == "an overload":
+        assert (caller_of_the_first(0.0), second_body(0.0)) == (100.0, 200.0)
+    elif registered_with.startswith("locals"):
+        assert caller_of_the_first(1.0) == 0.0 and 0.0 < second_body(1.0) < 1e-8
+    else:
+        assert caller_of_the_first(0.0) == math.inf
 
 
 def test_a_retired_alias_stays_retired_when_its_body_is_registered_again():
@@ -2212,43 +2534,48 @@ def test_a_colliding_body_takes_its_name_under_the_registry_lock(monkeypatch):
 
 
 def test_a_claim_after_a_reload_of_the_proxy_module_does_not_take_over_a_registered_name(tmp_path):
-    """After ``importlib.reload`` of the proxy module, a new function still gets a name that no function holds.
+    """After ``importlib.reload`` of the proxy module, a new function still receives a name that no function holds.
 
-    The reload starts the module's count of claims again at zero, and llvmlite's table of registered symbols keeps the
-    names. A claim that trusted the count would register the first name again and point it at the new function. A
-    caller compiled afterwards that holds the first function as a constant would then run the new one. The two
-    functions here capture ``numpy.sin`` and ``numpy.cos``, which the alias leaves out, so both compute one alias.
-    The reload runs in a child process, because it replaces the module's classes for every later test.
+    The reload resets the module's count of claims to zero, and llvmlite's table of registered symbols keeps the
+    names. A claim that relied on the count would register the first name again and point it at the new function. A
+    caller compiled afterwards that holds the first function as a constant would then run the new function. The two
+    functions here capture two classes of the user's own, which the alias leaves out, so both compute one alias. The
+    classes have the same fields in another order, so the first function returns its argument and the second returns
+    the argument plus one. The reload runs in a child process, because it replaces the module's classes for every
+    later test.
     """
     script = tmp_path / "claim_after_reload.py"
     script.write_text(textwrap.dedent('''
         import importlib
+        from collections import namedtuple
 
-        import numpy
         from numba import float64, njit
 
         import numbox.core.proxy.proxy
         from numbox.utils.highlevel import cres
 
+        Left = namedtuple("Left", ["first", "second"])
+        Right = namedtuple("Right", ["second", "first"])
 
-        def make(op):
+
+        def make(shape):
             @cres(float64(float64))
             def body(x):
-                return op(x)
+                return shape(x, x + 1.0).first
             return body
 
 
-        sine = make(numpy.sin)
+        left = make(Left)
         importlib.reload(numbox.core.proxy.proxy)
-        cosine = make(numpy.cos)
+        right = make(Right)
 
 
         @njit
-        def call_sine(x):
-            return sine(x)
+        def call_left(x):
+            return left(x)
 
 
-        print(sine._numbox_jit_alias, cosine._numbox_jit_alias, call_sine(0.0))
+        print(left._numbox_jit_alias, right._numbox_jit_alias, call_left(0.0))
     '''), encoding="utf-8")
     env = dict(os.environ, NUMBA_CACHE_DIR=str(tmp_path / "nbcache"), PYTHONPATH=os.pathsep.join(sys.path))
     done = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, env=env, timeout=300)
@@ -2256,6 +2583,53 @@ def test_a_claim_after_a_reload_of_the_proxy_module_does_not_take_over_a_registe
     first, second, result = done.stdout.split()
     assert second == first + "_1", "the two functions did not compute one alias, or the second took the first's name"
     assert result == "0.0", "after the reload, the caller of the first function ran the second"
+
+
+def test_the_alias_holds_a_function_of_math_that_a_body_reads_beside_a_value_without_a_fingerprint():
+    """Two bodies that read a class of the user's and differ only in a function of ``math`` have two aliases.
+
+    The class has no fingerprint, so numbox names the bodies with the weaker fingerprint. The alias holds the function
+    of ``math`` there as well, and the class is the only value that the alias leaves out.
+    """
+    import numbox.core.proxy.proxy as proxy_module
+    pair = collections.namedtuple("Pair", ["a", "b"])
+
+    def body_over(op):
+        ns = {"K": op, "P": pair}
+        exec("def body(x):\n    return K(x) + P(x, x).a\n", ns)  # nosec B102 - a fixed test snippet
+        return ns["body"]
+
+    aliases, left_out = [], []
+    for op in (math.sin, math.cos, math.sin):
+        opaque = []
+        aliases.append(proxy_module._stable_cfunc_alias(body_over(op), float64(float64), opaque=opaque))
+        left_out.append(opaque)
+    assert aliases[0] == aliases[2] != aliases[1]
+    assert left_out == [[pair]] * 3
+
+
+def test_the_alias_holds_a_function_of_math_that_a_helper_without_a_fingerprint_reads():
+    """Two bodies whose helpers differ only in a function of ``math`` have two aliases.
+
+    Each helper also reads a class of the user's own, so the helper has no fingerprint. numbox walks such a helper as it
+    walks the body. The alias therefore holds the function of ``math``, and the class is the only value that it leaves
+    out.
+    """
+    import numbox.core.proxy.proxy as proxy_module
+    pair = collections.namedtuple("Pair", ["a", "b"])
+
+    def body_over(op):
+        ns = {"K": op, "P": pair, "njit": njit}
+        exec("@njit\ndef helper(x):\n    return P(K(x), x).a\n\n\ndef body(x):\n    return helper(x)\n", ns)  # nosec B102
+        return ns["body"]
+
+    aliases, left_out = [], []
+    for op in (math.sin, math.cos, math.sin):
+        opaque = []
+        aliases.append(proxy_module._stable_cfunc_alias(body_over(op), float64(float64), opaque=opaque))
+        left_out.append(opaque)
+    assert aliases[0] == aliases[2] != aliases[1]
+    assert left_out == [[pair]] * 3
 
 
 def test_a_second_claim_of_an_alias_takes_its_name_under_the_claim_lock(monkeypatch):

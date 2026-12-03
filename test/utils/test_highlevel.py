@@ -610,6 +610,49 @@ def test_a_struct_method_identity_follows_the_attributes_of_a_module_that_only_n
     assert identity.endswith(";ns:helpers=module(helpers);ns;module_attrs=<opaque>")
 
 
+def test_a_struct_method_that_reads_a_class_of_the_user_through_a_module_stays_cacheable():
+    """A method that reads ``helpers.Pair`` keeps its fingerprint, so its struct is cached.
+
+    No text describes a class of the user's own, and the fingerprint leaves out such a value that a function reads
+    through a module. A method can read such a value where numba compiles nothing of it, for example in a
+    ``numba.objmode`` block. The cached struct is also loaded after the class has changed, which the utils page states
+    as a limit. The module reaches the method through its globals, or only through the struct's ``ns``.
+    """
+    import collections
+    import types
+
+    helpers = types.ModuleType("helpers")
+    helpers.Pair = collections.namedtuple("Pair", ["a", "b"])
+    own, through_ns = {"helpers": helpers}, {}
+    exec("def method(self):\n    return helpers.Pair(self.x, self.x).a\n", own)  # nosec B102 - fixed test snippet
+    exec("def method(self):\n    return helpers.Pair(self.x, self.x).a\n", through_ns)  # nosec B102 - fixed snippet
+    identities = [_method_identity(own["method"], None), _method_identity(through_ns["method"], {"helpers": helpers})]
+    assert [cacheable for _text, cacheable in identities] == [True, True]
+    helpers.Pair = collections.namedtuple("Pair", ["b", "a"])
+    assert _method_identity(own["method"], None) == identities[0]
+
+
+def test_a_struct_method_identity_follows_an_attribute_that_a_module_level_getattr_of_an_ns_module_provides():
+    """The identity of a method changes with ``lazy.SCALE``, which the module ``lazy`` provides through ``__getattr__``.
+
+    The module reaches the method only through the struct's ``ns``. numbox reads a module that has a module-level
+    ``__getattr__`` only through the attributes that the code reads directly on it. Without those, the identity would
+    leave ``lazy.SCALE`` out, and the next process would load the struct that was compiled for the first value.
+    """
+    import types
+
+    lazy = types.ModuleType("lazy")
+    scope = {}
+    exec("def method(self):\n    return self.x * lazy.SCALE\n", scope)  # nosec B102 - fixed test snippet
+    identities = []
+    for scale in (2.0, 3.0):
+        lazy.__getattr__ = lambda name, scale=scale: scale
+        identity, cacheable = _method_identity(scope["method"], {"lazy": lazy})
+        assert cacheable and identity.endswith(f";ns:lazy=module(lazy);ns;module_attrs=[lazy.SCALE={scale}]")
+        identities.append(identity)
+    assert identities[0] != identities[1]
+
+
 def test_a_struct_method_identity_gains_no_part_when_ns_provides_no_module_attribute():
     """A method whose ``ns`` holds no module that it reads an attribute of keeps the identity that it had.
 

@@ -751,7 +751,8 @@ def _halved_by_cres(x):
 
 
 def test_a_function_passed_through_cres_is_keyed(monkeypatch):
-    seen = _keyed_at_decoration(monkeypatch, highlevel)
+    # cres compiles the function through _compile_body of the proxy module, as @proxy does.
+    seen = _keyed_at_decoration(monkeypatch, proxy_module)
     highlevel.cres(numba.float64(numba.float64), cache=True)(_halved)
     assert seen == [True]
     assert not cache_key._keys(_halved)
@@ -760,7 +761,7 @@ def test_a_function_passed_through_cres_is_keyed(monkeypatch):
 def test_a_function_passed_through_proxy_is_keyed_and_so_is_its_wrapper(monkeypatch):
     seen = _keyed_at_decoration(monkeypatch, proxy_module)
     wrapper = proxy(numba.float64(numba.float64), jit_options={"cache": True})(_halved)
-    assert seen == [True]
+    assert seen == [True, True]
     assert wrapper._cache._numbox_keyed[0] == "njit"
     assert wrapper(3.0) == 1.5
     assert explain_cache_key(wrapper.as_func)["flags"].startswith("kind=njit;")
@@ -779,7 +780,8 @@ def test_the_key_of_a_proxied_body_and_of_a_cres_function_holds_the_alias():
 
     numba's key holds a function's bytecode and closure, which are equal for two functions that differ only in a value
     that they read through a module. The alias holds that value, so each function has a cache entry of its own. The
-    wrapper of a ``@proxy`` function and a ``numbox_njit`` function have no alias, and their key has no fourth item.
+    wrapper of a ``@proxy`` function calls the body by a name, here the alias, and the wrapper's key holds that name. A
+    ``numbox_njit`` function has no alias, and its key has no fourth item.
     """
     wrapper = proxy(numba.float64(numba.float64), jit_options={"cache": True})(_quartered)
     explained = explain_cache_key(wrapper.as_func)
@@ -790,10 +792,47 @@ def test_the_key_of_a_proxied_body_and_of_a_cres_function_holds_the_alias():
     value = highlevel.cres(numba.float64(numba.float64), cache=True)(_quartered_by_cres)
     assert explain_cache_key(value)["alias"] + "_jit" == value._numbox_jit_alias
 
-    assert "alias" not in explain_cache_key(wrapper)
+    assert explain_cache_key(wrapper)["alias"] == explained["alias"]
+    assert cache_key._key_part(wrapper._cache._numbox_keyed, wrapper._cache._numbox_alias)[3] == explained["alias"]
     plain = numbox_njit(cache=True)(_plain)
     assert "alias" not in explain_cache_key(plain)
     assert len(cache_key._key_part(plain._cache._numbox_keyed, plain._cache._numbox_alias)) == 3
+
+
+_HELD = None
+
+
+def _calls_what_a_global_holds(x):
+    return _HELD(x)
+
+
+def _eighth_by_cres(x):
+    return x / 8.0
+
+
+def test_the_key_of_a_function_whose_globals_hold_a_numbox_function_ends_with_a_mark(monkeypatch):
+    """numbox ends the key of a function with a mark while the function's globals hold a numbox function.
+
+    numba's key holds no global, so numba alone gives a function one key whether a global holds a jitted function or
+    a numbox function. With the mark, the function has an entry for each of the two cases. numbox marks the key of
+    every function that numba caches, so the key of a ``numba.njit`` function has the mark as well.
+    ``explain_cache_key`` reports the mark, because two results that differ must belong to two different keys.
+    """
+    keyed = numbox_njit(cache=True)(_calls_what_a_global_holds)
+    unkeyed = njit(cache=True)(_calls_what_a_global_holds)
+
+    def keys():
+        codegen = cpu_target.target_context.codegen()
+        return [func._cache._index_key((numba.float64,), codegen) for func in (keyed, unkeyed)]
+
+    monkeypatch.setattr(sys.modules[__name__], "_HELD", njit(_quartered))
+    without = keys()
+    assert all(key[-1] != cache_key._HOLDS_ALIASES for key in without)
+    assert "holds_numbox_function" not in explain_cache_key(keyed)
+
+    monkeypatch.setattr(sys.modules[__name__], "_HELD", highlevel.cres(numba.float64(numba.float64))(_eighth_by_cres))
+    assert keys() == [key + (__name__, cache_key._HOLDS_ALIASES) for key in without]
+    assert explain_cache_key(keyed)["holds_numbox_function"] is True
 
 
 def test_the_builders_kernel_names_fold_the_keyed_settings(monkeypatch):

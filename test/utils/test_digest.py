@@ -155,6 +155,36 @@ def test_digest_varies_with_a_named_function_that_a_module_attribute_holds():
         assert digests[0] != digests[1]
 
 
+def test_digest_of_a_callback_that_calls_a_function_with_a_pipeline_class_of_its_own_varies_with_a_named_function():
+    """The digest of such a callback still changes with the builtin function that a module attribute holds.
+
+    The callback calls ``helpers.op`` and a jitted function that compiles with a ``pipeline_class`` of its own. The
+    fingerprint names the pipeline class, so the callback keeps the fingerprint that folds ``helpers.op``. The digest
+    also changes with the name of the pipeline class.
+    """
+    import math
+    import types
+
+    from numba.core.compiler import Compiler
+
+    helpers = types.ModuleType("helpers")
+
+    def digests_for(pipeline_name):
+        with_pipeline = njit(pipeline_class=type(pipeline_name, (Compiler,), {}))(lambda x: x)
+
+        def callback(x):
+            return helpers.op(x) + with_pipeline(x)
+
+        digests = []
+        for op in (math.sin, math.cos):
+            helpers.op = op
+            digests.append(digest("subject", [callback]))
+        return digests
+
+    first, again, renamed = digests_for("Own"), digests_for("Own"), digests_for("Other")
+    assert first[0] != first[1] and first == again and first[0] != renamed[0]
+
+
 def test_digest_of_a_table_function_that_reads_its_dtype_varies_with_data_that_a_module_attribute_holds():
     """The digest of a body that reads a dtype global and ``helpers.SCALE`` changes with the value of ``helpers.SCALE``.
 
