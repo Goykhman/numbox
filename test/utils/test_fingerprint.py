@@ -1694,8 +1694,8 @@ def test_for_an_alias_a_helper_that_the_definition_of_an_intrinsic_reads_first_k
     """A helper without a text is walked with the module attributes that it reads wherever the walk meets it first.
 
     The body calls an intrinsic and a helper, and the definition of the intrinsic reads the same helper. The walk
-    reaches the helper in the definition first. It leaves out what the definition itself reads through a module, and
-    it still folds ``cfg.K`` for the helper. Two bodies whose helpers differ only in ``cfg.K`` have two texts.
+    reaches the helper in the definition first, and it folds ``cfg.K`` for the helper there. Two bodies whose helpers
+    differ only in ``cfg.K`` have two texts.
     """
     pair = collections.namedtuple("Pair", "a b")
 
@@ -1709,6 +1709,30 @@ def test_for_an_alias_a_helper_that_the_definition_of_an_intrinsic_reads_first_k
 
     texts = [_fingerprint_function_best_effort(body(k), [], fold_module_attrs=True, for_alias=True) for k in (2.0, 3.0)]
     assert "cfg.K=2.0" in texts[0] and "dispatcher-besteffort(ref(" in texts[0] and texts[0] != texts[1]
+
+
+@pytest.mark.parametrize("for_alias", [False, True])
+def test_the_weaker_fingerprint_folds_the_module_attributes_that_the_definition_of_an_intrinsic_reads(for_alias):
+    """With ``fold_module_attrs``, the text of an ``@intrinsic`` holds the module attributes that its definition reads.
+
+    The definition reads ``cfg.K`` when numba compiles a caller of the intrinsic, so two callers that numba compiles
+    with two values of ``cfg.K`` run different code. ``digest`` passes ``fold_module_attrs``, and ``@proxy`` and
+    ``cres`` pass ``for_alias`` as well. Without ``fold_module_attrs``, the text leaves the attribute out, as it does
+    for an attribute that the function itself reads.
+    """
+    cfg = types.ModuleType("cfg")
+    ns = {"cfg": cfg}
+    exec("def d(typingctx, x):\n"  # nosec B102 - a fixed test snippet
+         "    def codegen(context, builder, sig, args):\n"
+         "        return context.get_constant(sig.return_type, cfg.K)\n"
+         "    return x(x), codegen\n", ns)
+    body = _make("def f(x):\n    return scale(x)\n", scale=intrinsic(ns["d"]))
+    texts = []
+    for value in (2.0, 3.0):
+        cfg.K = value
+        texts.append(_fingerprint_function_best_effort(body, [], fold_module_attrs=True, for_alias=for_alias))
+    assert "cfg.K=2.0" in texts[0] and "cfg.K=3.0" in texts[1]
+    assert "cfg.K" not in _fingerprint_function_best_effort(body, [], for_alias=for_alias)
 
 
 def test_for_an_alias_a_chain_of_helpers_deeper_than_the_recursion_limit_ends_in_a_placeholder():

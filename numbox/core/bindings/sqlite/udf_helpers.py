@@ -210,11 +210,12 @@ def _compile_callbacks(stem, srcs, state_type, fns):
     # @intrinsic _cast_int_to_void_p of the usual argv_pp idiom, digest falls back to a weaker fingerprint. It names the
     # type of such a value instead of the value. The definition of an @intrinsic of the user's is the exception: the
     # weaker fingerprint walks it. The weaker fingerprint holds the module attributes that the callback reads, with the
-    # same placeholder for an attribute whose value has no fingerprint. An edit to a value without a fingerprint
-    # therefore keeps the anchor and the cached code. The utils page describes the case under "If a SQLite function
-    # keeps returning old results". A fingerprint names its function's module, and that name is __main__ in every run
-    # of a script, so callbacks and a state type defined in a script's __main__ get the same digest in each run.
-    # test_xprocess_cache_no_growth and test_invalidation_on_literal_edit run that case in subprocesses.
+    # same placeholder for a function, a type or data without a fingerprint. It leaves out a class of the user's own, as
+    # the full fingerprint does. An edit to a value without a fingerprint therefore keeps the anchor and the cached
+    # code. The utils page describes the case under "If a SQLite function keeps returning old results". A fingerprint
+    # names its function's module, and that name is __main__ in every run of a script, so callbacks and a state type
+    # defined in a script's __main__ get the same digest in each run. test_xprocess_cache_no_growth and
+    # test_invalidation_on_literal_edit run that case in subprocesses.
     udaf_digest = digest(state_id, list(fns.values()))
     # The anchor's name ends in a hash of the code text, which starts with the digest, so a new digest writes a new
     # anchor and compiles new code.

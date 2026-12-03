@@ -66,10 +66,11 @@ def digest(subject, fns):
 
     For a Python function or a dispatcher, the hash is the same in every process. The weaker fingerprint puts the name
     of a value's type in place of each value without a fingerprint, so an edit to such a value leaves the hash
-    unchanged. It holds the module attributes that the function reads, with the same placeholder for an attribute
-    whose value has no fingerprint. An ``@intrinsic`` of the user's gets no such name: the weaker
-    fingerprint walks the function that the decorator wraps in the same way. A cloudpickle can differ in every process,
-    as it does for an object whose class is defined in the script that runs.
+    unchanged. It holds the module attributes that the function reads, with the same placeholder for a function, a type
+    or data without a fingerprint. It leaves out a class of the user's own that the function reads as a module
+    attribute, as the full fingerprint does. An ``@intrinsic`` of the user's gets no such name: the weaker fingerprint
+    walks the function that the decorator wraps in the same way. A cloudpickle can differ in every process, as it does
+    for an object whose class is defined in the script that runs.
     """
     h = hashlib.sha256()
     h.update(repr(subject).encode("utf-8"))
@@ -101,13 +102,14 @@ def digest(subject, fns):
             text = _fingerprint_or_none(_fingerprint_function, py)
             if text is None:
                 # The function reads a value without a fingerprint as a global, a closure value or a default. The
-                # best-effort fingerprint still folds the constants, closure values, defaults and globals that have
-                # one. It sorts the elements of sets, so the result does not depend on PYTHONHASHSEED. It puts the
-                # name of the type in place of each value without a fingerprint, except an @intrinsic of the user's,
-                # whose definition function it walks in the same way. It folds the module attributes that the
-                # function reads, with the same placeholder for an attribute whose value has no fingerprint. An edit
-                # to a value without a fingerprint therefore leaves the digest unchanged. A SQLite registration
-                # named after the digest then loads the code compiled before the edit.
+                # best-effort fingerprint still folds the constants, closure values, defaults and globals that have one.
+                # It sorts the elements of sets, so the result does not depend on PYTHONHASHSEED. It puts the name of
+                # the type in place of each value without a fingerprint, except an @intrinsic of the user's, whose
+                # definition function it walks in the same way. It folds the module attributes that the function reads,
+                # with the same placeholder for a function, a type or data without a fingerprint. It leaves out a class
+                # of the user's own, as the full fingerprint does. An edit to a value without a fingerprint therefore
+                # leaves the digest unchanged. A SQLite registration named after the digest then loads the code compiled
+                # before the edit.
                 text = _fingerprint_function_best_effort(py, fold_module_attrs=True)
             h.update(text.encode("utf-8"))
             continue

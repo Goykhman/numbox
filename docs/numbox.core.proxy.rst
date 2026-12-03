@@ -485,9 +485,10 @@ numbox records, beside the cache entry of a function, each numbox function that 
 was written, and the variable that held it. The record covers a proxied function that the code calls, and a ``cres``
 function or an ``.as_func`` that it holds as a constant. numbox looks for them in the globals that the code reads, in
 its closure variables and default arguments, in the tuples, lists, sets and dicts among those values, and in the
-attributes of the modules among them. It looks in the same places of each jitted function that the code calls. If a
-later run finds another function in one of these variables, or a numbox function in another variable, numbox discards
-the entry, and numba compiles the caller again::
+attributes of the modules among them. It looks in the same places of each function that the code calls and that numba
+compiles into the caller. Such a function is a jitted function, a ``@vectorize``, ``@guvectorize`` or ``@stencil``
+function, a plain Python function, or a method of a jitclass. If a later run finds another function in one of these
+variables, or a numbox function in another variable, numbox discards the entry, and numba compiles the caller again::
 
     StaleProxyCacheWarning: numbox: discarding a stale numba cache entry and recompiling: pipeline.twice-9.py312 was
     cached while its globals held other numbox functions (no longer held: numbox_pxy_scale_e653de386ea6678b_jit as
@@ -537,14 +538,15 @@ and it leaves the cache unchanged.
 A process that has not imported numbox computes no mark. It finds no entry with the mark, so it does not load code
 that calls a numbox function, which it could not call. It compiles the caller and saves an entry of its own.
 
-The check has three limits. numbox finds no function that the code reaches in a way that is not listed above. It finds
-no function that the code reads on a module with a module-level ``__getattr__`` in another way than directly, for
-example after the code has stored the module in a local variable. The record names the variable that holds a numbox
-function, and not the variable that holds a jitted function. A later run can therefore bind a global to another jitted
-function and leave the record unchanged, if the caller also reaches both jitted functions in another way. Two closures
-that one factory returned also leave it unchanged when a later run exchanges them between the caller's variables,
-because the record names both by the same module and qualified name. numba then loads the entry, as it does without
-numbox, and the caller calls the functions as the earlier run held them.
+The check has three limits. numbox finds no function that the code reaches in a way that is not listed above, such as
+through the implementation of an ``@overload`` that you wrote. It finds no function that the code reads on a module with
+a module-level ``__getattr__`` in another way than directly, for example after the code has stored the module in a local
+variable. The record names the variable that holds a numbox function, and not the variable that holds a jitted function.
+A later run can therefore bind a global to another jitted function and leave the record unchanged, if the caller also
+reaches both jitted functions in another way. Two closures that one factory returned also leave it unchanged when a
+later run exchanges them between the caller's variables, because the record names both by the same module and qualified
+name. numba then loads the entry, as it does without numbox, and the caller calls the functions as the earlier run held
+them.
 
 .. _proxy_after_0_7_10:
 

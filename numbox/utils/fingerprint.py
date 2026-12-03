@@ -48,6 +48,7 @@ from numba.core.types import ExternalFunction, Type
 from numba.core.types.function_type import CompileResultWAP
 from numba.core.types.functions import Dispatcher as DispatcherType
 from numba.core.typing.templates import Signature, builtin_registry
+from numba.experimental.jitclass.base import JitClassType
 from numba.np.ufunc.dufunc import DUFunc
 from numba.np.ufunc.gufunc import GUFunc
 from numba.stencils.stencil import StencilFunc
@@ -1075,6 +1076,28 @@ def _fingerprint_module_attrs(referenced: set[str], namespace: dict, seen: set[i
     return f";module_attrs=[{';'.join(sorted(attrs))}]" if attrs else ""
 
 
+def _compiled_functions(value: Any) -> list:
+    """Return the Python functions that numba compiles for ``value`` and links into a caller of ``value``.
+
+    ``value`` is a ``@vectorize`` function, a ``@guvectorize`` function, a ``@stencil`` function or a jitclass. A
+    jitclass has one function for each method, each static method and each accessor of a property. numba keeps the
+    function of each kind under a name of its own. An item of the result is ``None`` if the installed version of numba
+    does not have that name.
+    """
+    if isinstance(value, DUFunc):
+        return [getattr(value, "__wrapped__", None)]
+    if isinstance(value, GUFunc):
+        return [getattr(getattr(value, "gufunc_builder", None), "py_func", None)]
+    if isinstance(value, StencilFunc):
+        return [getattr(getattr(getattr(value, "kernel_ir", None), "func_id", None), "func", None)]
+    class_type = getattr(value, "class_type", None)
+    dispatchers = [*getattr(class_type, "jit_methods", {}).values(),
+                   *getattr(class_type, "jit_static_methods", {}).values()]
+    for accessors in getattr(class_type, "jit_props", {}).values():
+        dispatchers.extend(accessors.values())
+    return [getattr(dispatcher, "py_func", None) for dispatcher in dispatchers]
+
+
 def _reachable_aliases(func: FunctionType) -> tuple[str, ...]:
     """Return, sorted, each place where code compiled from ``func`` holds a numbox function that it can call by name.
 
@@ -1100,9 +1123,12 @@ def _reachable_aliases(func: FunctionType) -> tuple[str, ...]:
     The walk starts at ``func`` and follows what numba treats as a constant. Those are the globals that the code
     loads, the closure variables and the default arguments. Among those values, the walk follows the elements of a
     tuple, list, set or dict and the attributes of a module that the code names. The walk enters the Python function
-    of each dispatcher, each ``@vectorize`` function and each plain function that it reaches, because numba links
-    their code into the caller. It does not enter a function of NumPy, numba, numbox or the standard library. It does
-    not enter the body behind an alias either, because the caller does not hold that body.
+    of each dispatcher and each plain function that it reaches, because numba links their code into the caller. It
+    also enters the functions that :func:`_compiled_functions` returns for each ``@vectorize``, ``@guvectorize`` or
+    ``@stencil`` function and for each jitclass that it reaches. It does not enter a function of NumPy, numba, numbox
+    or the standard library. It does not enter the body behind an alias either, because the caller does not hold
+    that body. It does not enter the implementation of an ``@overload`` or the definition of an ``@intrinsic``, so
+    the result holds no numbox function that the caller reaches only through one of them.
 
     The walk looks into a module once for each function that reads through it. It takes the variables of the function
     in the order of their names. It looks into the modules that the variables hold before it looks into a module that
@@ -1169,10 +1195,11 @@ def _reachable_aliases(func: FunctionType) -> tuple[str, ...]:
                     yield alias, name
                 else:
                     enter(value.py_func)
-            elif isinstance(value, DUFunc):
-                enter(getattr(value, "__wrapped__", None))
             elif isinstance(value, FunctionType):
                 enter(value)
+            elif isinstance(value, (DUFunc, GUFunc, StencilFunc, JitClassType)):
+                for function in _compiled_functions(value):
+                    enter(function)
             elif isinstance(value, (tuple, list)):
                 for position, element in enumerate(value):
                     yield from held(element, f"{name}[{position}]")
@@ -1341,7 +1368,8 @@ def _fingerprint_function_best_effort(func: FunctionType, opaque: Optional[list]
 
     An ``@intrinsic`` of the user's whose definition is a Python function gets no placeholder. The function walks its
     definition function in the same way, with placeholders for the values in it that have no fingerprint, such as a
-    numba type read by a bare name. The walk leaves out what a definition reads through a module or an object, so the
+    numba type read by a bare name. With ``fold_module_attrs``, it folds the module attributes that the definition
+    reads, as it folds those of ``func``. The walk leaves out what a definition reads through an object, so the
     intrinsic itself is appended to ``opaque`` as well. An intrinsic of NumPy, numba, numbox or the standard library
     gets the placeholder, or its name with ``for_alias``, so the alias of a numbox binding that reads ``_call_lib_func``
     does not depend on the code of that intrinsic. ``walked`` maps the id of each intrinsic of the user's that the walk
@@ -1357,15 +1385,17 @@ def _fingerprint_function_best_effort(func: FunctionType, opaque: Optional[list]
         if id(value) in walked:
             return f"intrinsic-ref({walked[id(value)]})"
         walked[id(value)] = len(walked)
-        # The best-effort rules leave out what the definition reads through a module or an object, as in cfg.K, so two
-        # intrinsics with one text can compile to different code. The intrinsic itself is therefore appended to opaque
-        # as well, and _opaque_values_match distinguishes two such intrinsics.
+        # The best-effort rules leave out what the definition reads through an object, as in cfg.K, and without
+        # fold_module_attrs also what it reads through a module. Two intrinsics with one text can therefore compile
+        # to different code. The intrinsic itself is appended to opaque as well, and _opaque_values_match
+        # distinguishes two such intrinsics.
         if opaque is not None:
             opaque.append(value)
         # A chain of intrinsics, each of whose definitions reads the next, is walked by recursion. A chain of a few
         # hundred exceeds the recursion limit, and the intrinsic at which it does gets the placeholder of its type.
         try:
-            defn = _fingerprint_function_best_effort(value._defn, opaque, walked, for_alias=for_alias)
+            defn = _fingerprint_function_best_effort(value._defn, opaque, walked,
+                                                     fold_module_attrs=fold_module_attrs, for_alias=for_alias)
         except RecursionError:
             return f"<opaque:{type(value).__name__}>"
         options = _canon({"prefer_literal": value._prefer_literal, **value._ctor_kwargs})

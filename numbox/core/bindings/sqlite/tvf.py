@@ -361,9 +361,9 @@ def _compile_xfilter(stem, arg_tags, out_dtype, fn):
     # that changes the digest compiles new code. If fn reads a value without a fingerprint, digest falls back to a
     # weaker fingerprint. It names the type of such a value instead of the value. The definition of an @intrinsic of the
     # user's is the exception: the weaker fingerprint walks it. The weaker fingerprint holds the module attributes that
-    # fn reads, with the same placeholder for an attribute whose value has no fingerprint. An edit to a value without a
-    # fingerprint therefore keeps the anchor and the cached code. The utils page describes the case under "If a SQLite
-    # function keeps returning old results".
+    # fn reads, with the same placeholder for a function, a type or data without a fingerprint. It leaves out a class of
+    # the user's own, as the full fingerprint does. An edit to a value without a fingerprint therefore keeps the anchor
+    # and the cached code. The utils page describes the case under "If a SQLite function keeps returning old results".
     tvf_digest = digest((out_dtype, tuple(arg_tags)), [fn])
     code_txt = "# tvf-digest: %s\n%s" % (tvf_digest, src)
     anchor = _anchor_path(_ANCHOR_SUBDIR, stem, code_txt)

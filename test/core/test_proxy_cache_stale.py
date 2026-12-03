@@ -1133,6 +1133,87 @@ def test_the_walk_names_the_variable_and_the_function_that_hold_each_numbox_func
     ]))
 
 
+@pytest.mark.parametrize("kind", [
+    "vectorize", "guvectorize", "stencil", "jitclass method", "jitclass static method", "jitclass property",
+    "jitclass setter", "jitclass constructor",
+])
+def test_the_walk_enters_each_function_that_numba_links_into_the_caller(kind):
+    """``_reachable_aliases`` names a numbox function that the caller reaches only through a function of ``kind``.
+
+    numba compiles the Python function of a ``@vectorize``, ``@guvectorize`` or ``@stencil`` function and of each
+    method, static method and property accessor of a jitclass, and links the code into the caller. The item of the
+    result names the linked function as the holder.
+    """
+    from numba import guvectorize, stencil, vectorize
+    from numba.core.types import float64
+    from numba.experimental import jitclass
+
+    from numbox.utils.fingerprint import _reachable_aliases
+    from numbox.utils.highlevel import cres
+
+    def body_one(x):
+        return x + 1.0
+
+    one = cres(float64(float64))(body_one)
+
+    def scalar(x):
+        return one(x)
+
+    def rows(x, out):
+        out[0] = one(x[0])
+
+    def window(a):
+        return one(a[0])
+
+    class Op:
+        def __init__(self):
+            self.value = one(0.0)
+
+        def apply(self, x):
+            return one(x)
+
+        @staticmethod
+        def static(x):
+            return one(x)
+
+        @property
+        def twice(self):
+            return one(self.value)
+
+        @twice.setter
+        def twice(self, x):
+            self.value = one(x)
+
+    linked, holder = {
+        "vectorize": lambda: (vectorize(scalar), "scalar"),
+        "guvectorize": lambda: (guvectorize("(n)->(n)")(rows), "rows"),
+        "stencil": lambda: (stencil(window), "window"),
+        "jitclass method": lambda: (jitclass([("value", float64)])(Op), "Op.apply"),
+        "jitclass static method": lambda: (jitclass([("value", float64)])(Op), "Op.static"),
+        "jitclass property": lambda: (jitclass([("value", float64)])(Op), "Op.twice"),
+        "jitclass setter": lambda: (jitclass([("value", float64)])(Op), "Op.twice"),
+        "jitclass constructor": lambda: (jitclass([("value", float64)])(Op), "Op.__init__"),
+    }[kind]()
+    if kind.startswith("jitclass"):
+        # Each test keeps the one function of the class that it names, so that no other function reaches the alias.
+        class_type = linked.class_type
+        keep = {"jitclass method": "apply", "jitclass constructor": "__init__"}.get(kind)
+        for name in [name for name in class_type.jit_methods if name != keep]:
+            del class_type.jit_methods[name]
+        if kind != "jitclass static method":
+            class_type.jit_static_methods.clear()
+        accessor = {"jitclass property": "get", "jitclass setter": "set"}.get(kind)
+        for accessors in class_type.jit_props.values():
+            for name in [name for name in accessors if name != accessor]:
+                del accessors[name]
+
+    def caller(x):
+        return linked(x)
+
+    here = f"{__name__}.{caller.__qualname__.rsplit('.', 1)[0]}"
+    assert _reachable_aliases(caller) == (f"{one._numbox_jit_alias} as one in {here}.{holder}",)
+
+
 def test_the_walk_finds_what_two_functions_read_through_one_module():
     """``_reachable_aliases`` looks into a module once for each function that reads through it.
 
@@ -2059,6 +2140,112 @@ def test_cached_callers_follow_a_global_that_holds_another_proxied_function(tmp_
     assert "rebound_proxy_callers.plain-" not in rebound["WARNINGS"], rebound["WARNINGS"]
     again = _fields(_run_probe(probe, env))
     assert (again["STATS_call_value"], again["RESULT_gu_value"], again["WARNINGS"]) == ("served", "2.0", ""), again
+
+
+def _write_linked_function_scenario(tmp_path):
+    """Write three cached callers that reach a proxied function only through a function that numba links into them.
+
+    The first caller calls a ``@guvectorize`` function, the second a ``@stencil`` function and the third a method of a
+    jitclass. Each of those three reads the global ``VALUE`` of ``rebound_bindings``, which
+    :func:`_write_rebound_proxy_scenario` writes. No caller holds a numbox function itself.
+    """
+    _write_rebound_proxy_scenario(tmp_path)
+    (tmp_path / "linked_callers.py").write_text(textwrap.dedent('''
+        """Three cached callers. Each calls one function that reads the global and that numba links into the caller."""
+        import numpy as np
+        from numba import guvectorize, njit, stencil
+        from numba.core.types import float64
+        from numba.experimental import jitclass
+
+        from rebound_bindings import VALUE
+
+
+        @guvectorize([(float64[:], float64[:])], "(n)->(n)", nopython=True)
+        def kernel(x, out):
+            for i in range(x.shape[0]):
+                out[i] = VALUE(x[i])
+
+
+        @stencil
+        def window(a):
+            return VALUE(a[0])
+
+
+        @jitclass([])
+        class Op:
+            def __init__(self):
+                pass
+
+            def apply(self, x):
+                return VALUE(x)
+
+
+        @njit(cache=True)
+        def through_guvectorize(x):
+            out = np.empty_like(x)
+            kernel(x, out)
+            return out[0]
+
+
+        @njit(cache=True)
+        def through_stencil(x):
+            return window(x)[0]
+
+
+        @njit(cache=True)
+        def through_jitclass(x):
+            return Op().apply(x[0])
+    '''), encoding="utf-8")
+    probe = tmp_path / "linked_probe.py"
+    probe.write_text(textwrap.dedent('''
+        import warnings
+
+        import numpy as np
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            import linked_callers
+            for name in ("through_guvectorize", "through_stencil", "through_jitclass"):
+                fn = getattr(linked_callers, name)
+                print(f"RESULT_{name}", fn(np.zeros(3)), flush=True)
+                hits = sum(fn.stats.cache_hits.values())
+                misses = sum(fn.stats.cache_misses.values())
+                state = "served" if hits and not misses else "compiled" if misses and not hits else f"{hits}/{misses}"
+                print(f"STATS_{name}", state, flush=True)
+
+        print("WARNINGS", " | ".join(f"{w.category.__name__}: {w.message}".replace("\\n", " ") for w in caught))
+        print("DONE ok", flush=True)
+    '''), encoding="utf-8")
+    return probe
+
+
+def test_cached_callers_follow_a_global_of_a_function_that_numba_links_into_them(tmp_path):
+    """A cached caller is discarded when a function that numba links into it reads a global that holds another function.
+
+    The linked function is a ``@guvectorize`` function, a ``@stencil`` function or a method of a jitclass. The global
+    holds one of two proxied functions, and both are created in every run. The caller holds no numbox function itself,
+    so numbox finds the proxied function only if it looks into the linked function.
+    """
+    probe = _write_linked_function_scenario(tmp_path)
+    env = _probe_env(tmp_path, "nbcache")
+    callers = ("through_guvectorize", "through_stencil", "through_jitclass")
+
+    env["CONSTANT"] = "one"
+    assert [_warm(probe, env)[f"RESULT_{caller}"] for caller in callers] == ["1.0"] * 3
+    warm = _warm(probe, env)
+    assert [warm[f"STATS_{caller}"] for caller in callers] == ["served"] * 3, f"the callers did not cache: {warm}"
+    assert warm["WARNINGS"] == "", warm
+
+    env["CONSTANT"] = "two"
+    rebound = _fields(_run_probe(probe, env))
+    for caller in callers:
+        assert (rebound[f"RESULT_{caller}"], rebound[f"STATS_{caller}"]) == ("2.0", "compiled"), (
+            f"{caller} kept the function that the global no longer holds\n{rebound}"
+        )
+        assert f"linked_callers.{caller}-" in rebound["WARNINGS"], f"unannounced: {rebound['WARNINGS']}"
+    again = _fields(_run_probe(probe, env))
+    assert [again[f"STATS_{caller}"] for caller in callers] == ["served"] * 3, again
+    assert again["WARNINGS"] == "", again
 
 
 def test_cached_callers_follow_a_global_that_starts_to_hold_a_proxied_function(tmp_path):

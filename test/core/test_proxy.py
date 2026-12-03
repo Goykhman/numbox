@@ -1871,8 +1871,8 @@ def _make_module_scaled_binding(cfg, ty):
 
     ``ty`` is the numba type ``float64`` itself, which the intrinsic reads by its bare name, or the module
     ``numba.types``, whose ``float64`` the intrinsic reads as an attribute. An intrinsic has no fingerprint in either
-    style, and the best-effort walk leaves ``cfg.K`` out, so two such bindings made with two values of ``cfg.K``
-    compute one alias.
+    style. The alias of the binding holds ``cfg.K`` if ``cfg`` is a module. If ``cfg`` is another object, the alias
+    leaves ``cfg.K`` out, and two such bindings made with two values of ``cfg.K`` compute one alias.
     """
     @intrinsic
     def scale(typingctx, x):
@@ -1889,24 +1889,75 @@ def _make_module_scaled_binding(cfg, ty):
 
 
 @pytest.mark.parametrize("ty", [float64, numba.types], ids=["bare_name", "module_style"])
-def test_two_bodies_over_intrinsics_that_differ_in_a_module_attribute_each_run_their_own_code(ty):
-    """Two bindings whose intrinsics differ only in ``cfg.K`` compute one alias and still each run their own body.
+@pytest.mark.parametrize("holder", ["module", "object"])
+def test_two_bodies_over_intrinsics_that_differ_in_a_module_attribute_each_run_their_own_code(ty, holder):
+    """Two bindings whose intrinsics differ only in ``cfg.K`` each run their own body.
 
-    The two intrinsics are two objects, which numbox compares as values without a fingerprint. It therefore reports
-    the collision and gives the second body a name of its own, and a jitted caller of each binding runs that binding's
-    body, 2.0 and 3.0. If numbox compared only the values inside the intrinsics' definitions, the second body would
-    replace the first under the shared alias, and both callers would return 3.0.
+    If ``cfg`` is a module, the alias holds ``cfg.K``, so each binding has an alias of its own and numbox does not
+    warn. If ``cfg`` is another object, the two bindings compute one alias. The two intrinsics are two objects, which
+    numbox compares as values without a fingerprint. It therefore reports the collision and gives the second body a
+    name of its own. A jitted caller of each binding runs that binding's body in both cases, 2.0 and 3.0. If numbox
+    compared only the values inside the intrinsics' definitions, the second body would replace the first under the
+    shared alias, and both callers would return 3.0.
+    """
+    import types
+
+    from numbox.core.proxy.proxy import AliasCollisionWarning
+
+    cfg = types.ModuleType("cfg") if holder == "module" else types.SimpleNamespace()
+    cfg.K = 2.0
+    first = _make_module_scaled_binding(cfg, ty)
+    cfg.K = 3.0
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        second = _make_module_scaled_binding(cfg, ty)
+    collided = any(issubclass(w.category, AliasCollisionWarning) for w in caught)
+    assert collided == (holder == "object"), [str(w.message) for w in caught]
+    assert second._numbox_proxy_alias.startswith(first._numbox_proxy_alias) == collided
+
+    @njit(float64(float64))
+    def call_first(x):
+        return first(x)
+
+    @njit(float64(float64))
+    def call_second(x):
+        return second(x)
+
+    assert (call_first(1.0), call_second(1.0)) == (2.0, 3.0)
+
+
+def test_two_bodies_over_one_intrinsic_follow_a_module_attribute_that_its_definition_reads():
+    """Two bodies that call one ``@intrinsic`` have an alias each if its definition reads two values of ``cfg.K``.
+
+    The definition reads ``cfg.K`` when numba compiles a body. The two bodies have one source and call one intrinsic,
+    so only ``cfg.K`` in the alias separates them. With one alias, numbox would take the second body for the first
+    body registered again, and a jitted caller of the first body would run the second.
     """
     import types
 
     from numbox.core.proxy.proxy import AliasCollisionWarning
 
     cfg = types.ModuleType("cfg")
+
+    @intrinsic
+    def scale(typingctx, x):
+        def codegen(context, builder, sig, args):
+            return builder.fmul(args[0], context.get_constant(float64, cfg.K))
+        return float64(float64), codegen
+
+    def make():
+        @proxy(float64(float64), jit_options={"cache": False})
+        def scaled(x):
+            return scale(x)
+        return scaled
+
     cfg.K = 2.0
-    first = _make_module_scaled_binding(cfg, ty)
+    first = make()
     cfg.K = 3.0
-    with pytest.warns(AliasCollisionWarning):
-        second = _make_module_scaled_binding(cfg, ty)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", AliasCollisionWarning)
+        second = make()
+    assert first._numbox_proxy_alias != second._numbox_proxy_alias
 
     @njit(float64(float64))
     def call_first(x):

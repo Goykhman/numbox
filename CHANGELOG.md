@@ -35,13 +35,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   bare name is now cached, and so is a derive that captures one. A derive that reads a global of its module compiles
   without a cache as before, and its graph maker is now cached if the global holds an enum class. A function that
   reads the class as a module attribute is compiled once more.
-- The alias of a `@proxy` function or of a `cres` function changes with this release in two more cases. In the first,
+- The alias of a `@proxy` function or of a `cres` function changes with this release in three more cases. In the first,
   the function reads a class of your own directly on a module, as in `helpers.Pair(x, y)`. Before, numbox left such a
   class out. It now records the class, and it compares the classes of two functions that compute one alias. In the
   second, the function calls a function without a fingerprint. Before, the alias held no part of such a function. It now
-  holds what that function reads. numbox repairs each cached caller of a function with a new alias once, as the first
-  entry describes. The fingerprint of a struct method, a `compile_kernel` formula or a derive leaves out such a class as
-  before, and so does `digest`.
+  holds what that function reads. In the third, the function calls an `@intrinsic` of your own whose definition reads a
+  value through a module, as in `config.SCALE`. The alias now holds that value. numbox repairs each cached caller of a
+  function with a new alias once, as the first entry describes. The fingerprint of a struct method, a `compile_kernel`
+  formula or a derive leaves out such a class as before, and so does `digest`.
 - The fingerprint of a function holds the names of the fields of a named tuple that the function reads, besides the
   elements of the tuple. It also holds the jit options and the `locals` that a `cres` function was compiled with, for
   each `cres` function that the function reads. It holds the identity of a `@vectorize` function that has one, and the
@@ -63,9 +64,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `NUMBOX_PROXY_CACHE_STRICT`, that run raises `StaleProxyCacheError` in place of the warning: delete the cache files,
   or run once without the variable. `explain_cache_key` returns `"holds_numbox_function": True` for a keyed function
   whose key has the mark.
-- The weaker fingerprint that `digest` computes for a callback that reads a value without a fingerprint holds the module
-  attributes that the callback reads. A SQLite aggregate, window or table-valued function whose callback reads a module
-  attribute and a value without a fingerprint therefore gets a new anchor with this release and compiles once more.
+- The weaker fingerprint that `digest` computes for a callback that reads a value without a fingerprint holds the data,
+  the functions and the types that the callback reads as module attributes. It holds them for the definition of an
+  `@intrinsic` of your own that the callback calls as well. A SQLite aggregate, window or table-valued function whose
+  callback reads a module attribute and a value without a fingerprint therefore gets a new anchor with this release and
+  compiles once more.
 
 ### Fixed
 
@@ -74,9 +77,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   NumPy, numba, numbox or the standard library. An example is `helpers.op(x)` with `helpers.op` bound to `numpy.sin` for
   one body and to `numpy.cos` for the other. Both bodies computed one alias, and numbox pointed the alias at the body
   that was decorated last. A body that calls an `@intrinsic` had the same defect for any value that it read through a
-  module, including a number. The alias leaves out a class of your own, such as a named tuple that the bodies read as
-  `helpers.K`. numbox now registers the second of two such bodies under a name of its own, with an
-  `AliasCollisionWarning`. It does the same if each body calls a helper of its own and only the helpers read the class.
+  module, including a number. Two bodies that call one `@intrinsic` of your own had the same defect for a value that the
+  definition of the intrinsic read through a module. The alias leaves out a class of your own, such as a named tuple
+  that the bodies read as `helpers.K`. numbox now registers the second of two such bodies under a name of its own, with
+  an `AliasCollisionWarning`. It does the same if each body calls a helper of its own and only the helpers read the
+  class.
 - A `@proxy` body or a `cres` function compiled with `cache=True` ran the code of another such function if the two had
   one source and differed only in a module attribute that the alias now holds. It also ran the code of an earlier run
   after the attribute held another value. numba's cache key for the function holds neither the attribute nor the alias,

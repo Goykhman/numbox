@@ -679,18 +679,18 @@ If a SQLite function keeps returning old results
 A SQLite aggregate, window or table-valued function can keep running code compiled from an earlier version of its
 callbacks. This happens when a callback reads a value without a fingerprint: ``digest`` then computes a weaker
 fingerprint for the callback. The weaker fingerprint still covers the callback's code, the values of the globals it
-reads by name and the values it reads as module attributes, such as ``config.SCALE`` or ``helpers.op``. It puts the
-name of each value's type in place of a value without a fingerprint, though, whether the callback reads the value by
-name or as a module attribute. An ``@intrinsic`` of your own is the exception: the weaker fingerprint covers the
-function that the decorator wraps in the same way, so two intrinsics that a factory makes over different values with
-a fingerprint, such as two numbers, give two anchors. Two intrinsics that it makes over two numba types, such as
-``float32`` and ``float64``, share one anchor, because a numba type has no fingerprint, and the second of them in a
-process runs the code compiled for the first. A callback that calls the intrinsic through a jitted function that the
-factory makes shares one anchor too, because such a jitted function has no fingerprint and gets a placeholder. Two
-intrinsics also share one anchor if their definition calls a helper function without a fingerprint that holds the
-number, such as a codegen helper that reads ``int64`` by its bare name. A later change to a value without a fingerprint
-therefore leaves the anchor's name unchanged. The registration then loads the code compiled before the change, and
-numbox gives no warning.
+reads by name and the values it reads as module attributes, such as ``config.SCALE`` or ``helpers.op``. It leaves out a
+class of your own that the callback reads as a module attribute, as the full fingerprint does. It puts the name of the
+value's type in place of every other value without a fingerprint, whether the callback reads the value by name or as a
+module attribute. An ``@intrinsic`` of your own is the exception: the weaker fingerprint covers the function that the
+decorator wraps in the same way, so two intrinsics that a factory makes over different values with a fingerprint, such
+as two numbers, give two anchors. Two intrinsics that it makes over two numba types, such as ``float32`` and
+``float64``, share one anchor, because a numba type has no fingerprint, and the second of them in a process runs the
+code compiled for the first. A callback that calls the intrinsic through a jitted function that the factory makes shares
+one anchor too, because such a jitted function has no fingerprint and gets a placeholder. Two intrinsics also share one
+anchor if their definition calls a helper function without a fingerprint that holds the number, such as a codegen helper
+that reads ``int64`` by its bare name. A later change to a value without a fingerprint therefore leaves the anchor's
+name unchanged. The registration then loads the code compiled before the change, and numbox gives no warning.
 
 A callback that calls a helper without a fingerprint through a module, as in ``helpers.step(x)``, can also keep running
 old code. A struct method, a formula or a derive that does so compiles without a cache. A SQLite registration stays
