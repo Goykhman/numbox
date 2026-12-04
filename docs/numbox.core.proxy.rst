@@ -433,8 +433,8 @@ only in that process. Two functions compute one alias in four cases:
 - a module is reloaded, which compiles its proxied functions again;
 - a function that builds proxied functions is called twice with equal arguments;
 - one function is decorated twice with the same signature and options;
-- two bodies differ only in a value that the alias leaves out. Examples are a class of your own, such as a named tuple
-  or a jitclass, and a value that is not the same in every process, which `If numbox warns of an alias collision`_
+- two bodies differ only in a value that the alias leaves out. Examples are a named tuple class of your own, the fields
+  of a jitclass, and a value that is not the same in every process, which `If numbox warns of an alias collision`_
   describes.
 
 In a process where two functions share an alias, numbox does not load a cached caller that holds either function as a
@@ -447,12 +447,18 @@ affected, and its cache entry loads in every process.
 The alias holds a builtin function, a NumPy ufunc, a numba type, and a function or a class of NumPy, numba, numbox or
 the standard library, wherever the function or a function that it calls reads one. Two functions that differ only in
 such a value, as in ``K = math.sin`` and ``K = math.cos``, therefore have an alias and a cache entry each, whether one
-process creates both or each of two processes creates one. The alias also holds how each function that the body calls
-was compiled. For a jitted function, that is its options and the types that it was declared with. It is also the name of
-its pipeline class, if the function compiles with a ``pipeline_class`` other than numba's default. For a ``@vectorize``
-function, it is also the identity. For a ``cres`` function, it is the signature, the options and the ``locals``. For a
-``@register_jitable`` function, it is the options that ``@register_jitable`` was given. The alias does not hold the
-implementation of an ``@overload`` that you wrote for a plain Python function.
+process creates both or each of two processes creates one. The alias also holds how a jitted function, a
+``@vectorize`` function, a ``cres`` function or a ``@register_jitable`` function that the body calls was compiled. For a
+jitted function, that is its options and the types that it was declared with. It is also the name of its pipeline class,
+if the function compiles with a ``pipeline_class`` other than numba's default. For a ``@vectorize`` function, it is also
+the identity. For a ``cres`` function, it is the signature, the options and the ``locals``. For a ``@register_jitable``
+function, it is the options that ``@register_jitable`` was given. The alias does not hold the implementation of an
+``@overload`` that you wrote for a plain Python function.
+
+For a ``@guvectorize`` function, a ``@stencil`` function and a jitclass that the body calls, the alias holds the code of
+the kernel or of each method, and what that code reads. An edit to such a function in another file therefore gives the
+body another alias and another cache entry. The alias does not hold how numba compiles the value itself: the layout and
+the signatures of a ``@guvectorize`` function, the options of a ``@stencil`` function, or the fields of a jitclass.
 
 numbox detects a shared alias only in a process that creates both functions, and only when the process creates the
 second. Two cached functions can differ only in a value that the alias leaves out and that a global or a module

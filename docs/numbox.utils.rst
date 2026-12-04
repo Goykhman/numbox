@@ -669,9 +669,10 @@ hold yet. The fingerprint leaves out a value that the function reads on such a m
 it has stored the module in a local variable. A change to such a value does not change the fingerprint. Delete the cache
 files of the code that depends on such a value after it changes. For a ``@proxy`` function, numbox computes from the
 fingerprint the name under which callers reach the compiled body. That fingerprint holds more of these values, as the
-list above says. It also holds what a function without a fingerprint reads, if the body calls that function. The proxy
-page explains what happens when the body reads a value that this fingerprint still leaves out (:ref:`if numbox warns of
-an alias collision <proxy_alias_collision>`).
+list above says. It also holds what a function without a fingerprint reads, if the body calls that function. Such a
+function can be the kernel of a ``@guvectorize`` or ``@stencil`` function, or a method of a jitclass. The proxy page
+explains what happens when the body reads a value that this fingerprint still leaves out (:ref:`if numbox warns of an
+alias collision <proxy_alias_collision>`).
 
 If a SQLite function keeps returning old results
 ''''''''''''''''''''''''''''''''''''''''''''''''

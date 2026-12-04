@@ -70,9 +70,11 @@ def _body_fingerprint(func, opaque=None):
     (``numbox.utils.fingerprint._identity_text``). It holds a placeholder for the type of any other value that has no
     form stable across processes. Two kinds of value are the exception, and numbox walks them as it walks the body: the
     definition function of an ``@intrinsic`` of the user's, and a function without a fingerprint that the body calls.
-    The fingerprint therefore holds what such a function reads. If ``opaque`` is a list, each value that has a
-    placeholder and each such intrinsic is appended to it. :func:`_publish_cfunc_alias` compares those values to
-    distinguish a second body from the same body registered twice.
+    The fingerprint therefore holds what such a function reads. For a ``@guvectorize`` function, a ``@stencil`` function
+    and a jitclass, numbox walks the kernel or each method in the same way. If ``opaque`` is a list, each value that has
+    a placeholder and each such intrinsic is appended to it. Each ``@guvectorize`` function, ``@stencil`` function and
+    jitclass is appended to it as well, because no text describes how numba compiles the value itself.
+    :func:`_publish_cfunc_alias` compares those values to distinguish a second body from the same body registered twice.
     """
     # The strict walker raises on the first value that has no canonical form, such as a class of the user's own or an
     # @intrinsic of the user's. The best-effort walker then folds every value that it can canonicalize, and it folds

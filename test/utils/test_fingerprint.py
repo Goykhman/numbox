@@ -1752,6 +1752,157 @@ def test_for_an_alias_a_chain_of_helpers_deeper_than_the_recursion_limit_ends_in
     assert [value.__name__ for value in opaque if type(value) is types.FunctionType][0].startswith("h")
 
 
+_LINKED_PAIR = collections.namedtuple("Pair", "a b")
+
+
+def _linked(kind, op, offset=0.0, rows=None):
+    """Return a ``@guvectorize`` function, a ``@stencil`` function or a jitclass whose code calls ``op``.
+
+    The code also reads a named tuple class, which has no text, and adds ``offset``. The jitclass calls ``op`` in a
+    static method and reads the class in a method, so a walk that enters only its first function does not reach ``op``.
+    ``rows`` replaces the Python function of the ``@guvectorize`` function.
+    """
+    from numba.experimental import jitclass
+
+    names = {"OP": op, "P": _LINKED_PAIR}
+    if kind == "guvectorize":
+        return guvectorize("(n)->(n)")(rows or _make(f"def f(x, out):\n    out[0] = P(OP(x[0]), x[0]).a + {offset}\n",
+                                                     **names))
+    if kind == "stencil":
+        return stencil(_make(f"def f(a):\n    return P(OP(a[0]), a[0]).a + {offset}\n", **names))
+    exec(textwrap.dedent(f"""
+        class Op:
+            def __init__(self):
+                pass
+
+            def apply(self, x):
+                return P(x, x).a
+
+            @staticmethod
+            def static(x):
+                return OP(x) + {offset}
+    """), names)  # nosec B102 - a fixed test snippet
+    return jitclass([])(names["Op"])
+
+
+@pytest.mark.parametrize("kind, name", [("guvectorize", "gufunc"), ("stencil", "stencil"), ("jitclass", "jitclass")])
+def test_for_an_alias_the_weaker_fingerprint_walks_each_function_that_numba_links_into_the_caller(kind, name):
+    """With ``for_alias``, the text holds what the code of a ``@guvectorize`` function, a ``@stencil`` function or a
+    jitclass reads.
+
+    numba compiles the kernel of a ``@guvectorize`` or ``@stencil`` function and each method of a jitclass, and links
+    the code into the body that calls it. The walk enters each of these functions as it enters the body. Two bodies
+    whose linked functions differ only in ``math.sin`` and ``math.cos``, or only in a constant, therefore have two
+    texts. No text describes how numba compiles the value itself, so ``opaque`` holds the value, and after it the class
+    that the linked function reads. Two bodies that call the same value match. Two bodies that call two values with the
+    same code have one text and do not match. A value that the body reads twice is walked once, and so is a value that
+    the body reaches through a module. Without ``for_alias``, the value gets one placeholder.
+    """
+    def text_of(value, source="def f(x):\n    return helper(x)\n", **options):
+        tools = types.ModuleType("tools")
+        tools.linked = value
+        body = _make(source, helper=value, again=value, tools=tools)
+        opaque = []
+        return _fingerprint_function_best_effort(body, opaque, fold_module_attrs=True, **options), opaque
+
+    sine = _linked(kind, math.sin)
+    placeholder = f"<opaque:{type(sine).__name__}>"
+    (text, left_out), (same, also_left_out) = text_of(sine, for_alias=True), text_of(sine, for_alias=True)
+    assert f"helper={name}-besteffort(" in text and "OP=builtin(math.sin)" in text and placeholder not in text
+    assert text == same and left_out == [sine, _LINKED_PAIR] and _opaque_values_match(left_out, also_left_out)
+
+    twin, twin_left_out = text_of(_linked(kind, math.sin), for_alias=True)
+    assert twin == text and not _opaque_values_match(left_out, twin_left_out)
+    assert text_of(_linked(kind, math.cos), for_alias=True)[0] != text
+    assert text_of(_linked(kind, math.sin, 1.0), for_alias=True)[0] != text
+
+    twice, twice_left_out = text_of(sine, "def f(x):\n    return again(x) + helper(x)\n", for_alias=True)
+    assert f"again={name}-besteffort(" in twice and f"helper={name}-ref(0)" in twice
+    assert twice_left_out == [sine, _LINKED_PAIR]
+    through_a_module, module_left_out = text_of(sine, "def f(x):\n    return tools.linked(x)\n", for_alias=True)
+    assert f"tools.linked={name}-besteffort(" in through_a_module and "OP=builtin(math.sin)" in through_a_module
+    assert module_left_out == [sine, _LINKED_PAIR]
+
+    weaker, weaker_left_out = text_of(sine)
+    assert f"helper={placeholder}" in weaker and "builtin(math.sin)" not in weaker and weaker_left_out == [sine]
+
+
+def test_for_an_alias_a_linked_function_that_the_walk_meets_twice_is_walked_once():
+    """The Python function of a ``@guvectorize`` function and of a jitted helper is walked once if it is one function.
+
+    The body calls a jitted function and a ``@guvectorize`` function that were built from one Python function. The
+    walk takes the globals in the order of their names. The value that it meets second holds the number of the first
+    meeting in place of the code, whichever of the two the walk meets first.
+    """
+    rows = _make("def f(x, out):\n    out[0] = P(x[0], x[0]).a\n", P=_LINKED_PAIR)
+    linked = _linked("guvectorize", None, rows=rows)
+
+    def text_of(source):
+        body = _make(source, a_jitted=njit(rows), helper=linked, z_jitted=njit(rows))
+        opaque = []
+        return _fingerprint_function_best_effort(body, opaque, fold_module_attrs=True, for_alias=True), opaque
+
+    text, opaque = text_of("def f(x):\n    return a_jitted(x) + helper(x)\n")
+    assert "a_jitted=dispatcher-besteffort(besteffort(" in text and "helper=gufunc-besteffort(ref(0))" in text
+    assert opaque == [_LINKED_PAIR, linked]
+    text, opaque = text_of("def f(x):\n    return helper(x) + z_jitted(x)\n")
+    assert "helper=gufunc-besteffort(besteffort(" in text and "z_jitted=dispatcher-besteffort(ref(1);" in text
+    assert opaque == [linked, _LINKED_PAIR]
+
+
+def test_for_an_alias_the_walk_ends_for_jitclasses_whose_methods_read_the_classes():
+    """Two jitclasses whose methods read each other are each walked once, and so is one whose method reads itself.
+
+    A method reads its class through the global that holds the class, so the walk meets the class again inside one of
+    its own methods. The class then has the number of its first meeting in place of its methods, and ``opaque`` holds
+    each class once.
+    """
+    from numba.experimental import jitclass
+
+    names = {}
+    exec(textwrap.dedent("""
+        class First:
+            def __init__(self):
+                pass
+
+            def other(self):
+                return Second()
+
+
+        class Second:
+            def __init__(self):
+                pass
+
+            def other(self):
+                return First()
+
+            def same(self):
+                return Second()
+    """), names)  # nosec B102 - a fixed test snippet
+    first = names["First"] = jitclass([])(names["First"])
+    second = names["Second"] = jitclass([])(names["Second"])
+    body = _make("def f():\n    return helper()\n", helper=first)
+    opaque = []
+    text = _fingerprint_function_best_effort(body, opaque, fold_module_attrs=True, for_alias=True)
+    assert text.count("jitclass-besteffort(") == 2 and "First=jitclass-ref(0)" in text
+    assert "Second=jitclass-ref(3)" in text and opaque == [first, second]
+
+
+def test_for_an_alias_a_linked_function_that_numba_keeps_under_another_name_leaves_one_placeholder():
+    """A ``@stencil`` function whose kernel numbox cannot find gets one placeholder, as it does without ``for_alias``.
+
+    ``_compiled_functions`` returns ``None`` for a function that the installed version of numba keeps under a name
+    that numbox does not know. The walk then has no code to enter. The value gets the placeholder of its type and is
+    appended to ``opaque`` once, so numbox still compares two bodies that call two such values.
+    """
+    window = _linked("stencil", math.sin)
+    window.kernel_ir = None
+    body = _make("def f(x):\n    return helper(x)\n", helper=window)
+    opaque = []
+    text = _fingerprint_function_best_effort(body, opaque, fold_module_attrs=True, for_alias=True)
+    assert "helper=<opaque:StencilFunc>" in text and "builtin(math.sin)" not in text and opaque == [window]
+
+
 @pytest.mark.parametrize("fold_named", [False, True, _FOLD_NAMED_FOR_DIGEST, _FOLD_NAMED_FOR_ALIAS])
 def test_the_text_of_a_named_tuple_holds_the_names_of_its_fields(fold_named):
     """Two named tuples with the same elements have two texts if their classes order the fields differently.

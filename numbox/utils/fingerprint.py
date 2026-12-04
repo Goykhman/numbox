@@ -1359,6 +1359,16 @@ def _fingerprint_function_best_effort(func: FunctionType, opaque: Optional[list]
     ``walked`` also maps the id of the Python function of each such helper to the order in which the walk met it. A
     Python function that the walk meets again, or that reaches itself, has that number in place of its body.
 
+    With ``for_alias``, a ``@guvectorize`` function, a ``@stencil`` function and a jitclass do not get one placeholder
+    either. The function walks each function that :func:`_compiled_functions` returns for the value, as it walks a
+    helper, so the text holds the code of the kernel or of each method and what that code reads. No text describes
+    how numba compiles the value itself, such as the layout of a ``@guvectorize`` function or the fields of a jitclass.
+    The value is therefore appended to ``opaque``, before the values that its functions read. ``walked`` maps the id of
+    the value to the order in which the walk met it, and a value that the walk meets again is folded as
+    ``gufunc-ref(<that number>)``, ``stencil-ref(<that number>)`` or ``jitclass-ref(<that number>)``. If
+    :func:`_compiled_functions` cannot find one of the functions, the value gets one placeholder, as without
+    ``for_alias``.
+
     ``@proxy`` names a body without a fingerprint with this function, and ``digest`` hashes such a function with it.
     ``make_structref`` and the work builder use it too, but they compile such code without a cache. Two different
     bodies that differ only in values without a fingerprint have the same result. If ``opaque`` is a list, the values
@@ -1430,8 +1440,11 @@ def _fingerprint_function_best_effort(func: FunctionType, opaque: Optional[list]
         # it that have none. A helper that reads math.sin beside a class of the user's own therefore keeps math.sin in
         # the alias. Two bodies whose jitted helpers are different objects with the same code and the same values match.
         # A list is not entered, because numba compiles no function that reads a list in a global or a closure variable.
+        # _canon_linked enters a @guvectorize function, a @stencil function and a jitclass.
         if isinstance(value, tuple):
             return f"{_sequence_name(value)}[" + ",".join(_canon(v) for v in value) + "]"
+        if isinstance(value, (GUFunc, StencilFunc, JitClassType)):
+            return _canon_linked(value)
         if isinstance(value, Dispatcher):
             kind, helper = "dispatcher", getattr(value, "py_func", None)
         elif isinstance(value, DUFunc):
@@ -1479,6 +1492,32 @@ def _fingerprint_function_best_effort(func: FunctionType, opaque: Optional[list]
             if opaque is not None:
                 opaque.append(value)
         return f"{kind}-besteffort({body};{options}{declared})"
+
+    def _canon_linked(value: Any) -> Optional[str]:
+        # numba links the kernel of a @guvectorize or @stencil function, and each method of a jitclass, into the code
+        # that calls it. _compiled_functions returns these functions, and _reachable_aliases enters them too. For an
+        # alias, the walk enters each of them as it enters a helper, so the text holds their code and what they read.
+        # No text describes how numba compiles the value itself, such as the layout of a @guvectorize function, the
+        # options of a @stencil function or the fields of a jitclass. The value is therefore appended to opaque as
+        # well. A value that the walk meets again has the number of its first meeting in place of its functions. If
+        # numbox cannot find one of the functions, the value keeps the one placeholder of its type.
+        kind = "gufunc" if isinstance(value, GUFunc) else "stencil" if isinstance(value, StencilFunc) else "jitclass"
+        if id(value) in walked:
+            return f"{kind}-ref({walked[id(value)]})"
+        functions = _compiled_functions(value)
+        if any(type(function) is not FunctionType for function in functions):
+            return None
+        walked[id(value)] = len(walked)
+        if opaque is not None:
+            opaque.append(value)
+        bodies = []
+        for function in functions:
+            if id(function) in walked:
+                bodies.append(f"ref({walked[id(function)]})")
+            else:
+                walked[id(function)] = len(walked)
+                bodies.append(_fingerprint_function_best_effort(function, opaque, walked, True, for_alias))
+        return f"{kind}-besteffort({','.join(bodies)})"
 
     def _canon_const(const: object) -> str:
         # A nested function, such as the codegen function of an @intrinsic, a lambda or a generator expression, is
