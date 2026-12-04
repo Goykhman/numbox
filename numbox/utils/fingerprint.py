@@ -22,6 +22,7 @@ also have a text where a function reads them by a bare name.
 
 ``_type_identity`` and ``_signature_identity`` return the texts for a numba type and a numba signature.
 """
+import contextvars
 import ctypes
 import dis
 import enum
@@ -165,6 +166,28 @@ def _defined_in_supplied_package(func: FunctionType) -> bool:
 _MAX_REPR_INT_BITS = 2048
 
 
+# This variable holds the enum classes that the walk for one alias has met, in the order of the walk. Its value is None
+# outside such a walk. The text of an enum class holds the qualified name of the class and its members, so two classes
+# with one name and the same members have one text. numba can compile two such classes as two types: it compiles
+# ``K.A is FIXED.A`` to a comparison if ``K`` and ``FIXED`` hold one class, and to ``False`` if they hold two. Two
+# bodies that differ only in which of two such classes a variable holds then have one alias and different code. The
+# code is not always different: numba compiles a member of an IntFlag or a StrEnum that a variable holds as an integer
+# or a string. The list holds the classes of every kind of enum. Therefore numbox also reports such a pair of bodies.
+#
+# _canon_value appends each enum class that it meets to this list, and numbox.core.proxy.proxy._body_fingerprint adds
+# the list to the values that @proxy and cres compare between two bodies with one alias. A context variable holds the
+# list, because the list belongs to one walk in one thread, and the walk reaches _canon_value through most functions
+# of this module. _canon_value records a class only in a call for an alias. A walk of another kind can run inside the
+# walk for an alias: the walk reads a module attribute, the read can import a module, and the module can compute a
+# fingerprint or a digest while it is imported. Such a walk runs once in a process, so its classes would be in the
+# list of the first registration of a body and missing from the list of the second.
+#
+# The list follows the walk, and the walk takes the elements of a dict or a set in the order of their iteration. An
+# equal dict or set with another order of iteration therefore gives another list, and numbox then reports one body
+# that is registered twice as two bodies.
+_ENUM_CLASSES_MET: contextvars.ContextVar = contextvars.ContextVar("numbox_enum_classes_met", default=None)
+
+
 def _sequence_name(value: Any) -> str:
     """Return the name of the type of a tuple or a list, with the names of the fields of a named tuple.
 
@@ -179,6 +202,12 @@ def _sequence_name(value: Any) -> str:
 
 
 def _canon_value(value: Any, seen: set[int], fold_named: bool | str = False) -> str:
+    if fold_named == _FOLD_NAMED_FOR_ALIAS and isinstance(value, (enum.EnumMeta, enum.Enum)):
+        # The class is recorded here, before any text is returned: a later test returns the repr of a member that is
+        # also an int or a str.
+        met = _ENUM_CLASSES_MET.get()
+        if met is not None:
+            met.append(value if isinstance(value, enum.EnumMeta) else type(value))
     if isinstance(value, int) and value.bit_length() > _MAX_REPR_INT_BITS:
         return hex(value)
     if value is None or isinstance(value, (bool, int, float, complex, str, bytes)):
@@ -209,7 +238,9 @@ def _canon_value(value: Any, seen: set[int], fold_named: bool | str = False) -> 
         # An enum class, as Color in Color.RED.value. numba compiles in the value of the member that the code names,
         # so the text holds the name and the value of each member. The members are sorted by name, because their order
         # in the class does not affect the compiled code. The text has no module, so a class of the main script has
-        # the same text in a worker process.
+        # the same text in a worker process. The text does not identify the class: two classes with one qualified name
+        # and the same members have one text. The comment on _ENUM_CLASSES_MET describes how @proxy and cres tell
+        # them apart.
         members = ",".join(f"{name}={_canon_value(member.value, seen, fold_named)}"
                            for name, member in sorted(value.__members__.items()))
         return f"enumclass({value.__qualname__};{members})"
@@ -1281,13 +1312,15 @@ def _fingerprint_function(func: FunctionType, seen: set[int], fold_named: bool |
 
 
 def _opaque_values_match(old: Sequence[Any], new: Sequence[Any]) -> bool:
-    """Return whether two lists of values without a fingerprint hold the same values, pair by pair, in this process.
+    """Return whether two lists of values that a fingerprint does not identify hold the same values, pair by pair.
 
-    The lists come from two calls of :func:`_fingerprint_function_best_effort` that gave the same fingerprint. The two
-    bodies then differ, if at all, only in these values, so equal values mean one body, and different values mean two
-    bodies that the fingerprint cannot separate. Two values match if they are the same object, if they compare equal,
-    or, for two ctypes function pointers, if they hold the same address and have the same call shape. The comparison
-    has to hold only within one process, so unlike the fingerprint it may compare addresses.
+    The lists come from two walks that gave the same fingerprint. Each holds the values without a fingerprint that
+    :func:`_fingerprint_function_best_effort` appended. For an alias, each also holds the enum classes that the walk
+    met, which ``numbox.core.proxy.proxy._body_fingerprint`` appends. The two bodies then differ, if at all, only in
+    these values, so equal values mean one body, and different values mean two bodies that the fingerprint cannot
+    separate. Two values match if they are the same object, if they compare equal, or, for two ctypes function
+    pointers, if they hold the same address and have the same call shape. Two enum classes match only if they are one
+    class. The comparison has to hold only within one process, so unlike the fingerprint it may compare addresses.
     """
     if len(old) != len(new):
         return False

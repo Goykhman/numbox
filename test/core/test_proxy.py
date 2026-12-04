@@ -9,6 +9,7 @@ exceptions raised in a body, and ``open_libm``, the helper that opens the math l
 callers is tested in ``test_proxy_cache_stale.py``.
 """
 import collections
+import enum
 import importlib
 import math
 import os
@@ -1456,6 +1457,133 @@ def test_bodies_that_differ_in_a_class_that_a_module_attribute_holds_are_detecte
 
     assert (call_first(0.0), call_second(0.0)) == (0.0, 1.0), "a jitted caller ran the body of the other function"
     assert (first(0.0), second(0.0)) == (0.0, 1.0)
+
+
+_ENUM_FIXED = enum.Enum("Scale", {"A": 1})
+_ENUM_K = _ENUM_FIXED
+
+
+def _one_more_if_k_holds_the_fixed_class(x):
+    """Return ``x + 1.0`` if the globals ``_ENUM_K`` and ``_ENUM_FIXED`` hold one enum class, and ``x + 2.0`` otherwise."""
+    return x + 1.0 if _ENUM_K.A is _ENUM_FIXED.A else x + 2.0
+
+
+@pytest.mark.parametrize("route", ["global", "module attribute", "member", "int member", "closure", "helper"])
+def test_bodies_that_differ_in_an_enum_class_with_the_text_of_another_are_detected(monkeypatch, route):
+    """Two bodies each run their own code if they differ only in the enum class that a variable holds.
+
+    The two classes have one qualified name and the same members. The alias holds the name and the members of an enum
+    class, so both bodies compute one alias. numba compiles the two classes as two types, and ``is`` between members of
+    two classes is ``False``. numbox compares the enum classes that the two bodies read, publishes the second body
+    under a name of its own and warns with ``AliasCollisionWarning``. The callers are compiled after both bodies exist.
+    If numbox treated the two bodies as one, the caller of the first would run the second. A body that reads the same
+    class as an earlier body is that body registered twice, and it keeps the alias without a warning.
+
+    The body reads the class in a global, as a module attribute, in its closure or through a helper that it calls. It
+    can also read a member of the class, which is an ``IntEnum`` member in one case.
+    """
+    import types
+
+    from numba.extending import register_jitable
+
+    from numbox.core.proxy.proxy import AliasCollisionWarning, _ABSENT_ALIASES
+    from numbox.utils.fingerprint import _ENUM_CLASSES_MET
+
+    base = enum.IntEnum if route == "int member" else enum.Enum
+    fixed, other = base("Scale", {"A": 1}), base("Scale", {"A": 1})
+    helpers = types.ModuleType("helpers")
+    helpers.FIXED = fixed
+    monkeypatch.setattr(sys.modules[__name__], "_ENUM_FIXED", fixed)
+
+    def make(scale):
+        helpers.K, helpers.MEMBER = scale, scale.A
+        monkeypatch.setattr(sys.modules[__name__], "_ENUM_K", scale)
+        if route == "global":
+            return proxy(float64(float64))(_one_more_if_k_holds_the_fixed_class)
+        if route == "module attribute":
+            def body(x):
+                return x + 1.0 if helpers.K.A is helpers.FIXED.A else x + 2.0
+        elif route in ("member", "int member"):
+            def body(x):
+                return x + 1.0 if helpers.MEMBER is helpers.FIXED.A else x + 2.0
+        elif route == "closure":
+            def body(x):
+                return x + 1.0 if scale.A is helpers.FIXED.A else x + 2.0
+        else:
+            @register_jitable
+            def helper(x):
+                return x + 1.0 if helpers.K.A is helpers.FIXED.A else x + 2.0
+
+            def body(x):
+                return helper(x)
+        return proxy(float64(float64))(body)
+
+    first = make(fixed)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", AliasCollisionWarning)
+        again = make(fixed)
+    assert again._numbox_proxy_alias == first._numbox_proxy_alias, "one body registered twice was taken for two bodies"
+    with pytest.warns(AliasCollisionWarning):
+        second = make(other)
+    assert first._numbox_proxy_alias != second._numbox_proxy_alias
+    assert first._numbox_proxy_alias in _ABSENT_ALIASES, "the shared name still identifies a body"
+    assert _ENUM_CLASSES_MET.get() is None, "the list of a walk is still set after the walk"
+
+    @njit(float64(float64))
+    def call_first(x):
+        return first(x)
+
+    @njit(float64(float64))
+    def call_second(x):
+        return second(x)
+
+    assert (call_first(1.0), call_second(1.0)) == (2.0, 3.0), "a jitted caller ran the body of the other function"
+    assert (first(1.0), second(1.0)) == (2.0, 3.0)
+
+
+def test_a_body_registered_twice_keeps_its_alias_when_another_walk_runs_inside_its_first_walk():
+    """One body registered twice keeps its alias if a walk of another kind runs inside the walk of its first registration.
+
+    The body reads ``lazy.SCALE``. The module ``lazy`` computes the attribute at its first read, as a package does when
+    it imports a submodule at its first access. While it does so, it computes the fingerprint of a function that reads
+    an enum class, as ``make_structref`` does for each method of a struct while a module is imported. That fingerprint
+    is not one for an alias, and the enum class is not a value of the body. The walk of the second registration finds
+    the attribute stored, so no other walk runs inside it. If the first walk recorded the class, numbox would compare
+    the two registrations as two bodies, and the second would lose the alias with ``AliasCollisionWarning``.
+    """
+    import types
+
+    from numbox.core.proxy.proxy import AliasCollisionWarning
+    from numbox.utils.fingerprint import _fingerprint_function
+
+    unit = enum.Enum("Unit", {"KM": 1000})
+
+    def in_meters(x):
+        return x * unit.KM.value
+
+    lazy = types.ModuleType("lazy")
+    walks = []
+
+    def load(name):
+        if name != "SCALE":
+            raise AttributeError(name)
+        walks.append(_fingerprint_function(in_meters, set(), fold_named=True))
+        lazy.SCALE = 2.0
+        return lazy.SCALE
+
+    lazy.__getattr__ = load
+
+    def body(x):
+        return x * lazy.SCALE
+
+    first = proxy(float64(float64))(body)
+    assert len(walks) == 1 and "enumclass(" in walks[0], "the other walk did not run or met no enum class"
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", AliasCollisionWarning)
+        again = proxy(float64(float64))(body)
+    assert again._numbox_proxy_alias == first._numbox_proxy_alias, "one body registered twice was taken for two bodies"
+    assert len(walks) == 1
+    assert (first(1.0), again(1.0)) == (2.0, 2.0)
 
 
 def test_bodies_whose_helpers_differ_in_a_class_that_a_module_attribute_holds_are_detected():

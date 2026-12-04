@@ -2700,6 +2700,66 @@ def test_cached_bodies_that_differ_in_a_value_that_the_alias_leaves_out_keep_the
 
 
 @pytest.mark.parametrize("body", ["proxy", "cres"])
+def test_cached_bodies_that_differ_in_an_enum_class_with_the_text_of_another_keep_their_own_code(tmp_path, body):
+    """Cached bodies each run their own code if they differ only in the enum class that a global holds.
+
+    The two classes have one qualified name and the same members. The alias holds the name and the members of an enum
+    class, so the bodies have one alias and one cache key. ``is`` between members of two classes is ``False`` in
+    compiled code, so a body returns ``2.0`` for ``1.0`` over the class ``FIXED`` and ``3.0`` over the class ``OTHER``.
+    numbox compares the enum classes that the bodies read. It compiles the second body of a process without the cache
+    and empties the cache index, as it does for two bodies that differ in a value that the alias leaves out. The third
+    body reads the same class as the first, and numbox compiles it without the cache too. The second run creates the
+    bodies in the other order.
+    """
+    probe = tmp_path / "enum_classes.py"
+    probe.write_text(textwrap.dedent('''
+        """Cached bodies with one source that differ only in the enum class that the global K holds.
+
+        The decorator of a @proxy function must not be above line 8 of its file.
+        """
+        import enum
+        import os
+
+        from numba.core.types import float64
+
+        from numbox.core.proxy.proxy import proxy
+        from numbox.utils.highlevel import cres
+
+        FIXED = enum.Enum("Scale", {"A": 1})
+        OTHER = enum.Enum("Scale", {"A": 1})
+        if os.environ["BODY"] == "cres":
+            DECORATOR = cres(float64(float64), cache=True)
+        else:
+            DECORATOR = proxy(float64(float64), jit_options={"cache": True})
+
+
+        def make(scale):
+            global K
+            K = scale
+
+            @DECORATOR
+            def body(x):
+                return x + 1.0 if K.A is FIXED.A else x + 2.0
+            return body
+
+
+        bodies = [make({"FIXED": FIXED, "OTHER": OTHER}[name]) for name in os.environ["ORDER"].split()]
+        dispatchers = [getattr(body, "as_func", body)._numbox_dispatcher for body in bodies]
+        print("RESULTS", *[body(1.0) for body in bodies], flush=True)
+        print("CACHES", *[type(dispatcher._cache).__name__ for dispatcher in dispatchers])
+        print("DONE ok", flush=True)
+    ''').lstrip("\n"), encoding="utf-8")
+    env = _probe_env(tmp_path, "nbcache")
+    env["BODY"] = body
+    for order in ("FIXED OTHER FIXED", "OTHER FIXED OTHER"):
+        env["ORDER"] = order
+        fields = _fields(_run_probe(probe, env))
+        wanted = " ".join({"FIXED": "2.0", "OTHER": "3.0"}[name] for name in order.split())
+        assert fields["RESULTS"] == wanted, f"with the order {order}, a body ran the code of another\n{fields}"
+        assert fields["CACHES"] == "FunctionCache NullCache NullCache", fields
+
+
+@pytest.mark.parametrize("body", ["proxy", "cres"])
 @pytest.mark.parametrize("place, second_order", [("closure", "Right Left"), ("lines", "Left Right")])
 def test_cached_bodies_with_one_alias_that_numba_keeps_apart_are_loaded_from_the_cache(tmp_path, body, place, second_order):
     """Cached bodies that differ only in a class of the user's own keep a cache entry each if numba separates them.

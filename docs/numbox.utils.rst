@@ -574,7 +574,8 @@ attribute, as in ``helpers.Pair(x, y)``. It also leaves out data without a finge
 module attribute, such as a tuple of numba types read as ``helpers.TYPES``. A change to such a class or to such data
 does not change the fingerprint. Delete the cache files of the code that depends on it after it changes. An enum class
 is the exception: the fingerprint holds the names and the values of its members, because numba compiles the value of a
-member into the code. A struct method, a formula or a derive that reads an ``@intrinsic`` of your own that way has no
+member into the code. It does not identify the class, so two enum classes with the same name and the same members
+have one fingerprint. A struct method, a formula or a derive that reads an ``@intrinsic`` of your own that way has no
 fingerprint, as the next section explains. A fingerprint never holds the implementation of an ``@overload``. It holds
 none of the options of a ``@register_jitable`` function if one of them has no fingerprint, such as a function passed as
 ``inline``. It holds the name of a pipeline class and none of its code, so an edit to the class does not change the

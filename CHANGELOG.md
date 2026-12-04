@@ -92,7 +92,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The alias and the cache entry of a cached `@proxy` function or `cres` function left out an enum class that the
   function read. Two such functions that differed only in the enum class that a global or a module attribute held
   therefore shared one entry, and the second ran the code that numba had compiled for the first. A cached function also
-  kept its code after a change to the value of a member of the class in another file.
+  kept its code after a change to the value of a member of the class in another file. The alias now holds the name and
+  the members of the class, and does not identify the class. For two classes with the same name and the same members,
+  numbox compares the classes that two functions of one process read, as it compares the values that the alias leaves
+  out.
 - Two cached `@proxy` functions or `cres` functions shared one alias and one cache entry if they differed only in a
   value that they read by a bare name and that numba compiles by its identity. Such a value is a builtin function, a
   ufunc, a numba type, or a function or a class of NumPy, numba, numbox or the standard library. An example is a body

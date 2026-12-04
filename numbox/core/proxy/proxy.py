@@ -38,7 +38,7 @@ from numbox.core.cache_key import (
 from numbox.core.configurations import _PROXY_CACHE_STRICT_ENV, _strict_cache_mode
 from numbox.utils.derive_wap import DeriveWAP
 from numbox.utils.fingerprint import (
-    _ABSENT_ALIASES, _FOLD_NAMED_FOR_ALIAS, _Unfingerprintable, _fingerprint_function,
+    _ABSENT_ALIASES, _ENUM_CLASSES_MET, _FOLD_NAMED_FOR_ALIAS, _Unfingerprintable, _fingerprint_function,
     _fingerprint_function_best_effort,
     _opaque_values_match,
 )
@@ -73,8 +73,10 @@ def _body_fingerprint(func, opaque=None):
     The fingerprint therefore holds what such a function reads. For a ``@guvectorize`` function, a ``@stencil`` function
     and a jitclass, numbox walks the kernel or each method in the same way. If ``opaque`` is a list, each value that has
     a placeholder and each such intrinsic is appended to it. Each ``@guvectorize`` function, ``@stencil`` function and
-    jitclass is appended to it as well, because no text describes how numba compiles the value itself.
-    :func:`_publish_cfunc_alias` compares those values to distinguish a second body from the same body registered twice.
+    jitclass is appended to it as well, because no text describes how numba compiles the value itself. Each enum class
+    that the walk meets is appended to it after those values, because two enum classes with one qualified name and the
+    same members have one text. :func:`_publish_cfunc_alias` compares the values in ``opaque`` to distinguish a second
+    body from the same body registered twice.
     """
     # The strict walker raises on the first value that has no canonical form, such as a class of the user's own or an
     # @intrinsic of the user's. The best-effort walker then folds every value that it can canonicalize, and it folds
@@ -84,10 +86,22 @@ def _body_fingerprint(func, opaque=None):
     # reads. numbox does not call the strict walker again without them. Its text would leave out an attribute that
     # holds a value without a fingerprint. Two bodies that differ only in that value would then be treated as one
     # body registered twice.
+    #
+    # An enum class has a text, which holds its name and its members and does not identify the class. Both walkers
+    # therefore record each enum class that they meet in _ENUM_CLASSES_MET, and the classes are appended to opaque
+    # after the walk. After a strict walk that raised, the list holds the classes of both walks. The comparison needs
+    # only that the list holds the same classes at each registration of one body, and it does.
+    met = []
+    token = _ENUM_CLASSES_MET.set(met)
     try:
-        return _fingerprint_function(func, set(), fold_named=_FOLD_NAMED_FOR_ALIAS)
-    except (_Unfingerprintable, RecursionError):
-        return _fingerprint_function_best_effort(func, opaque, fold_module_attrs=True, for_alias=True)
+        try:
+            return _fingerprint_function(func, set(), fold_named=_FOLD_NAMED_FOR_ALIAS)
+        except (_Unfingerprintable, RecursionError):
+            return _fingerprint_function_best_effort(func, opaque, fold_module_attrs=True, for_alias=True)
+    finally:
+        _ENUM_CLASSES_MET.reset(token)
+        if opaque is not None:
+            opaque.extend(met)
 
 
 def _seed_independent(option):
@@ -314,8 +328,9 @@ def _publish_cfunc_alias(alias, address, opaque):
 
 
 # _CACHED_BODIES maps the result of _cache_slot for a body that this process compiled with numba's cache to the witness
-# of that body. The witness holds the values that the alias leaves out, as in _PUBLISHED_ALIASES. The value is None
-# once a body with another witness had the same result. Only a body whose alias leaves out a value has an item.
+# of that body. The witness holds the values that the alias leaves out and the enum classes that the body reads, as in
+# _PUBLISHED_ALIASES. The value is None once a body with another witness had the same result. Only a body with such a
+# value or such a class has an item.
 _CACHED_BODIES = {}
 
 
@@ -351,10 +366,11 @@ def _shares_cache_entry(slot, opaque):
 def _compile_body(func, sig, jit_options, alias, opaque):
     """Compile ``func`` for ``sig`` with ``jit_options`` and return its dispatcher.
 
-    ``opaque`` holds the values of ``func`` that the alias leaves out, as :func:`_stable_cfunc_alias` collected them.
-    Two bodies that differ only in such a value have one alias. If the value is in the closure of each, numba's key
-    separates their cache entries. If it is a global or a module attribute, the two bodies have one cache entry, as
-    :func:`_cache_slot` determines, and the second would load the code that numba cached for the first.
+    ``opaque`` holds the values of ``func`` that the alias does not identify, as :func:`_stable_cfunc_alias` collected
+    them. Those are the values that the alias leaves out and the enum classes, of which the alias holds only the name
+    and the members. Two bodies that differ only in such a value have one alias. If the value is in the closure of
+    each, numba's key separates their cache entries. If it is a global or a module attribute, the two bodies have one
+    cache entry, as :func:`_cache_slot` determines, and the second would load the code that numba cached for the first.
 
     If another body of this process had the cache entry of ``func`` with other values, the function compiles ``func``
     without the cache. It also empties the cache index of ``func``, which removes the entry. A later process can

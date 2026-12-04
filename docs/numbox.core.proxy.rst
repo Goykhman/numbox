@@ -317,6 +317,18 @@ the shared alias. Cached callers of either body then recompile in every process 
 Registering the same body twice is not a collision. After a module reload, or when a function that builds proxied
 functions is called twice with equal arguments, the alias is pointed at the new compilation and numbox keeps using it.
 
+The alias holds the name and the members of an enum class, and does not identify the class. Two enum classes with the
+same qualified name and the same members therefore have one text in the alias. numba can compile them as two types: in
+compiled code, ``K.A is FIXED.A`` is ``False`` if ``K`` and ``FIXED`` hold two such classes. numbox compares the enum
+classes that two bodies with one alias read, as it compares the values that the alias leaves out. Two bodies are a
+collision if they differ only in the enum class that a variable holds and the two classes have one text. That holds
+for every kind of enum, including where numba compiles the same code for both bodies. A module reload creates the
+classes of the module again, and a function that defines a class creates one at each call. A body that reads such an
+enum class or such a named tuple class is therefore also a collision when it is registered again, although both
+bodies compile to the same code. numbox compares the bodies of one process only. If a later run binds the variable to
+the other class, a cached body keeps the code of the earlier run. Delete the cache files of the function after such a
+change.
+
 numba's cache key for a body holds the body's bytecode and a pickle of the values in its closure, and numbox adds the
 alias. Two cached bodies with one alias therefore have one key if they differ only in a value that a global or a module
 attribute holds. numbox compiles the second such body of a process without numba's cache, because numba would otherwise
@@ -438,9 +450,9 @@ only in that process. Two functions compute one alias in four cases:
 - a module is reloaded, which compiles its proxied functions again;
 - a function that builds proxied functions is called twice with equal arguments;
 - one function is decorated twice with the same signature and options;
-- two bodies differ only in a value that the alias leaves out. Examples are a named tuple class of your own, the fields
-  of a jitclass, and a value that is not the same in every process, which `If numbox warns of an alias collision`_
-  describes.
+- two bodies differ only in a value that the alias leaves out or does not identify. Examples are a named tuple class
+  of your own, the fields of a jitclass, an enum class with the same name and the same members as another, and a value
+  that is not the same in every process. `If numbox warns of an alias collision`_ describes the last two.
 
 In a process where two functions share an alias, numbox does not load a cached caller that holds either function as a
 module-level constant. Another process may create the two functions in the other order, so the alias does not identify

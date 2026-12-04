@@ -2284,6 +2284,49 @@ def test_the_fingerprint_of_a_function_follows_the_members_of_an_enum_class_that
         assert "module_attrs" not in _fingerprint_function(reads_odd, set(), fold_named)
 
 
+def test_the_walk_for_an_alias_records_each_enum_class_that_it_meets():
+    """``_canon_value`` appends each enum class that it meets to the list in ``_ENUM_CLASSES_MET``, if one is set.
+
+    Two enum classes with one qualified name and the same members have one text, and numba compiles them as two types.
+    ``@proxy`` and ``cres`` therefore compare the classes that the walks of two bodies met. The list holds the class of
+    a member too, also of a member that is an int and has the text of its repr. Two functions that differ only in
+    which of two such classes a global holds have one text and two lists. Without a list, the walk records nothing.
+    A walk that is not for an alias records nothing either, because it can run inside the walk for an alias.
+    """
+    from numbox.utils.fingerprint import _ENUM_CLASSES_MET
+
+    fixed, other = enum.Enum("Scale", {"A": 1}), enum.Enum("Scale", {"A": 1})
+    level = enum.IntEnum("Level", {"LOW": 1})
+    helpers = types.ModuleType("helpers")
+    helpers.MEMBER = fixed.A
+    source = "def f(x):\n    return x if K.A is FIXED.A else x + helpers.MEMBER.value + LOW\n"
+
+    def walk(scale):
+        reads = _make(source, K=scale, FIXED=fixed, LOW=level.LOW, helpers=helpers)
+        met = []
+        token = _ENUM_CLASSES_MET.set(met)
+        try:
+            return _fingerprint_function(reads, set(), _FOLD_NAMED_FOR_ALIAS), met
+        finally:
+            _ENUM_CLASSES_MET.reset(token)
+
+    (text, met), (text_again, met_again), (text_of_other, met_of_other) = walk(fixed), walk(fixed), walk(other)
+    assert text == text_again == text_of_other
+    assert met == met_again and set(met) == {fixed, level}
+    assert len(met_of_other) == len(met) and set(met_of_other) == {fixed, other, level}
+    assert _ENUM_CLASSES_MET.get() is None
+    _fingerprint_function(_make(source, K=other, FIXED=fixed, LOW=level.LOW, helpers=helpers), set(), _FOLD_NAMED_FOR_ALIAS)
+    assert _ENUM_CLASSES_MET.get() is None
+    met = []
+    token = _ENUM_CLASSES_MET.set(met)
+    try:
+        for fold_named in (False, True, _FOLD_NAMED_FOR_DIGEST):
+            _canon_value((fixed, fixed.A, level.LOW), set(), fold_named)
+    finally:
+        _ENUM_CLASSES_MET.reset(token)
+    assert met == [], "a walk that is not for an alias recorded its classes in the list of the walk around it"
+
+
 @pytest.mark.parametrize("first, second, text", [
     (math.sin, math.cos, "builtin(math.sin)"),
     (np.sin, np.cos, "ufunc(numpy.sin)"),
