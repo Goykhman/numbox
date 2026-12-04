@@ -2871,12 +2871,14 @@ def test_cached_bodies_that_differ_in_a_function_of_math_or_numpy_have_an_alias_
 
 
 def _write_linked_helper_scenario(tmp_path, offset):
-    """Write three cached bodies that each call one function that numba links into them, and return the probe.
+    """Write four cached bodies that each call one function that numba links into them, and return the probe.
 
     The first body calls a ``@guvectorize`` function, the second a ``@stencil`` function and the third a method of a
-    jitclass. Each of those three calls the global ``K`` of ``linked_helpers`` and adds ``offset``, which that file
-    holds as a literal. ``OP`` names the function that ``K`` holds, and ``BODY`` selects ``@proxy`` or ``cres``. A
-    second call rewrites only ``linked_helpers.py``. The result is the same as an edit to that file.
+    jitclass. The fourth body calls that method as well. It stores the module ``linked_helpers`` in a local variable
+    and reads the jitclass on that variable. Each of the three linked functions calls the global ``K`` of
+    ``linked_helpers`` and adds ``offset``, which that file holds as a literal. ``OP`` names the function that ``K``
+    holds, and ``BODY`` selects ``@proxy`` or ``cres``. A second call rewrites only ``linked_helpers.py``. The result
+    is the same as an edit to that file.
     """
     (tmp_path / "linked_helpers.py").write_text(textwrap.dedent(f'''
         """Three functions that numba links into a caller. Each calls the global ``K`` and adds a literal."""
@@ -2914,7 +2916,7 @@ def _write_linked_helper_scenario(tmp_path, offset):
     if probe.exists():
         return probe
     (tmp_path / "linked_bodies.py").write_text(textwrap.dedent('''
-        """Three cached bodies. Each calls one function of ``linked_helpers`` that numba links into it."""
+        """Four cached bodies. Each calls one function of ``linked_helpers`` that numba links into it."""
         import os
 
         import numpy as np
@@ -2923,6 +2925,7 @@ def _write_linked_helper_scenario(tmp_path, offset):
         from numbox.core.proxy.proxy import proxy
         from numbox.utils.highlevel import cres
 
+        import linked_helpers
         from linked_helpers import Op, kernel, window
 
         if os.environ["BODY"] == "cres":
@@ -2946,6 +2949,12 @@ def _write_linked_helper_scenario(tmp_path, offset):
         @DECORATOR
         def through_jitclass(x):
             return Op().apply(x)
+
+
+        @DECORATOR
+        def through_jitclass_on_a_local_module(x):
+            helpers = linked_helpers
+            return helpers.Op().apply(x)
     ''').lstrip("\n"), encoding="utf-8")
     probe.write_text(textwrap.dedent('''
         import warnings
@@ -2953,8 +2962,8 @@ def _write_linked_helper_scenario(tmp_path, offset):
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             import linked_bodies
-            bodies = [getattr(linked_bodies, name)
-                      for name in ("through_guvectorize", "through_stencil", "through_jitclass")]
+            bodies = [getattr(linked_bodies, name) for name in (
+                "through_guvectorize", "through_stencil", "through_jitclass", "through_jitclass_on_a_local_module")]
             print("RESULTS", *[body(0.0) for body in bodies], flush=True)
         dispatchers = [getattr(body, "as_func", body)._numbox_dispatcher for body in bodies]
         print("ALIASES", *[getattr(body, "_numbox_jit_alias", None) or body._numbox_proxy_alias for body in bodies])
@@ -2970,29 +2979,30 @@ def test_cached_bodies_follow_a_function_that_numba_links_into_them(tmp_path, bo
     """A cached body gets another alias and another cache entry when a function that numba links into it changes.
 
     The linked function is a ``@guvectorize`` function, a ``@stencil`` function or a method of a jitclass, and another
-    file than the body's defines it. numba's key for the body holds nothing of that file. The alias holds the code of
-    the linked function and the function that its global ``K`` holds. The second run binds ``K`` to ``math.cos``, and
-    the third run follows an edit to the literal that the linked function adds. Each run returns the value that the
-    code of that run computes. The fourth run restores the first state and loads the entries of the first run.
+    file than the body's defines it. One body stores the module of that file in a local variable and reads the jitclass
+    on that variable. numba's key for the body holds nothing of that file. The alias holds the code of the linked
+    function and the function that its global ``K`` holds. The second run binds ``K`` to ``math.cos``, and the third
+    run follows an edit to the literal that the linked function adds. Each run returns the value that the code of that
+    run computes. The fourth run restores the first state and loads the entries of the first run.
     """
     env = _probe_env(tmp_path, "nbcache")
     env["BODY"] = body
     aliases = []
     for op, offset, results, loaded in (
-        ("math.sin", 0.0, "0.0 0.0 0.0", "compiled"),
-        ("math.cos", 0.0, "1.0 1.0 1.0", "compiled"),
-        ("math.cos", 10.0, "11.0 11.0 11.0", "compiled"),
-        ("math.sin", 0.0, "0.0 0.0 0.0", "loaded"),
+        ("math.sin", 0.0, "0.0 0.0 0.0 0.0", "compiled"),
+        ("math.cos", 0.0, "1.0 1.0 1.0 1.0", "compiled"),
+        ("math.cos", 10.0, "11.0 11.0 11.0 11.0", "compiled"),
+        ("math.sin", 0.0, "0.0 0.0 0.0 0.0", "loaded"),
     ):
         probe = _write_linked_helper_scenario(tmp_path, offset)
         env["OP"] = op
         fields = _fields(_run_probe(probe, env))
         assert fields["RESULTS"] == results, f"over {op} and {offset}, a body ran the code of an earlier run\n{fields}"
-        assert fields["LOADED"] == " ".join([loaded] * 3), fields
+        assert fields["LOADED"] == " ".join([loaded] * 4), fields
         assert fields["WARNINGS"] == "", fields
         aliases.append(fields["ALIASES"].split())
     assert aliases[3] == aliases[0], aliases
-    for position in range(3):
+    for position in range(4):
         assert len({run[position] for run in aliases}) == 3, f"an alias did not follow its linked function: {aliases}"
 
 

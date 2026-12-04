@@ -952,6 +952,12 @@ def _fingerprint_module_attrs(referenced: set[str], namespace: dict, seen: set[i
     object. In the second, the code reads the attribute on a module that it reached in another way, for example through
     a default argument or a local variable.
 
+    For an alias, a jitclass that a module holds is not such a value. numba links each method of a jitclass into the
+    code that calls it. For an alias, the function therefore folds the class as it folds a value of the first kind. It
+    raises ``_Unfingerprintable`` wherever the code uses the attribute's name, and the weaker fingerprint then holds
+    the code of each method. A body that reads the class on a module in a local variable or in a default argument
+    therefore gets another alias after an edit to a method. The function leaves a jitclass out in every other mode.
+
     Data can hold a function, as a tuple of dispatchers does. Such data can have a text without ``fold_named`` and
     none with it, because one of its functions calls a helper without a fingerprint through a module. The function
     raises ``_Unfingerprintable`` for such data, as it does for an attribute that holds that function itself.
@@ -1016,10 +1022,12 @@ def _fingerprint_module_attrs(referenced: set[str], namespace: dict, seen: set[i
                 continue
             if fold_named and (type(value) is FunctionType or isinstance(value, (
                     Dispatcher, _Intrinsic, DUFunc, GUFunc, StencilFunc, CompileResultWAP, ExternalFunction,
-                    ctypes._CFuncPtr))):
+                    ctypes._CFuncPtr)) or (fold_named == _FOLD_NAMED_FOR_ALIAS and isinstance(value, JitClassType))):
                 # numba compiles a call of such a value from the value's own content, so the walk folds the value as
                 # a global read does. The walk raises for a value without a fingerprint. A jitted function or an
-                # @intrinsic that numbox or numba supplies is the exception: it has a name.
+                # @intrinsic that numbox or numba supplies is the exception: it has a name. For an alias, a jitclass
+                # is such a value too, because numba links its methods into the code that calls them. A jitclass is
+                # a value without a text in the other modes, and the walk leaves it out below.
                 try:
                     canon = _canon_value(value, seen, fold_named)
                 except (_Unfingerprintable, RecursionError):

@@ -1873,6 +1873,36 @@ def test_for_an_alias_a_linked_function_keeps_its_module_attributes_and_its_help
     assert text != text_of(3.0, math.sin) and text != text_of(1.0, math.cos)
 
 
+@pytest.mark.parametrize("source", [
+    pytest.param("def f(x):\n    return helpers.op().apply(x)\n", id="directly"),
+    pytest.param("def f(x):\n    h = helpers\n    return h.op().apply(x)\n", id="local variable"),
+    pytest.param("def f(x, h=helpers):\n    return h.op().apply(x)\n", id="default argument"),
+])
+def test_for_an_alias_the_walk_enters_a_jitclass_on_a_module_however_the_code_reaches_the_module(source):
+    """For an alias, the text holds the code of each method of a jitclass that a module holds.
+
+    The code reads the class directly on the module, on the module in a local variable, or on the module in a default
+    argument. numba links the methods into the code in all three cases. For an alias, the function therefore has no
+    fingerprint, and the weaker fingerprint holds what each method reads. Two bodies whose classes differ only in the
+    function that a static method calls have two texts. The walk leaves the class out in every other mode, and the
+    function keeps its fingerprint.
+    """
+    def body_over(op):
+        helpers = types.ModuleType("helpers")
+        helpers.op = _linked("jitclass", op)
+        return _make(source, helpers=helpers), helpers.op
+
+    body, klass = body_over(math.sin)
+    with pytest.raises(_Unfingerprintable):
+        _fingerprint_function(body, set(), _FOLD_NAMED_FOR_ALIAS)
+    opaque = []
+    text = _fingerprint_function_best_effort(body, opaque, fold_module_attrs=True, for_alias=True)
+    assert "op=jitclass-besteffort(" in text and "OP=builtin(math.sin)" in text and opaque == [klass, _LINKED_PAIR]
+    assert text != _fingerprint_function_best_effort(body_over(math.cos)[0], [], fold_module_attrs=True, for_alias=True)
+    for fold_named in (False, True, _FOLD_NAMED_FOR_DIGEST):
+        assert "module_attrs" not in _fingerprint_function(body, set(), fold_named)
+
+
 def test_for_an_alias_a_linked_function_that_the_walk_meets_twice_is_walked_once():
     """The Python function of a ``@guvectorize`` function and of a jitted helper is walked once if it is one function.
 
@@ -1947,6 +1977,21 @@ def test_for_an_alias_a_linked_function_that_numba_keeps_under_another_name_leav
     opaque = []
     text = _fingerprint_function_best_effort(body, opaque, fold_module_attrs=True, for_alias=True)
     assert "helper=<opaque:StencilFunc>" in text and "builtin(math.sin)" not in text and opaque == [window]
+
+
+def test_for_an_alias_a_jitclass_with_one_method_that_numbox_cannot_find_leaves_one_placeholder():
+    """A jitclass gets one placeholder if numbox cannot find the function of one of its methods.
+
+    ``_compiled_functions`` returns ``None`` for the method ``apply`` here, and a function for each other method of
+    the class. The walk then enters none of them, so the text does not hold ``math.sin``, which the static method
+    calls. The class gets the placeholder of its type and is appended to ``opaque`` once.
+    """
+    klass = _linked("jitclass", math.sin)
+    klass.class_type.jit_methods["apply"] = object()
+    body = _make("def f(x):\n    return helper().apply(x)\n", helper=klass)
+    opaque = []
+    text = _fingerprint_function_best_effort(body, opaque, fold_module_attrs=True, for_alias=True)
+    assert "helper=<opaque:JitClassType>" in text and "builtin(math.sin)" not in text and opaque == [klass]
 
 
 @pytest.mark.parametrize("fold_named", [False, True, _FOLD_NAMED_FOR_DIGEST, _FOLD_NAMED_FOR_ALIAS])
