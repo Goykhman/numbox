@@ -109,6 +109,10 @@ def _stable_cfunc_alias(func, main_sig, jit_options=None, opaque=None):
     ``jit_options``. A change to any of them renames the alias, and the cache check then discards each cached caller
     that refers to the old alias. The alias of an absent :func:`proxy_if_available` binding is the one that the present
     binding would have. ``opaque`` is passed on to :func:`_body_fingerprint`.
+
+    numba writes the text of the signature, and Python writes the text of the options. The function puts ``__main__``
+    in place of ``__mp_main__`` in both texts, because a worker process that ``multiprocessing`` starts with ``spawn``
+    imports the main script as ``__mp_main__``.
     """
     # numba names the body's C entry point with a tag from a per-process counter, the "v<N>" of
     # FunctionIdentity.unique_id. numba's cache key leaves the tag out, so one function can have a different name in
@@ -127,10 +131,19 @@ def _stable_cfunc_alias(func, main_sig, jit_options=None, opaque=None):
     # compiled last. A caller of the binding compiled under the numpy error model could then call the body compiled
     # under the python model. Under the python model, a division by zero raises, so the C entry point would discard the
     # exception and return 0.0 instead of inf.
+    #
+    # Either text can name the module of the main script, which a spawn worker imports as __mp_main__. The text of the
+    # options names it for a pipeline_class that the script defines, and the text of the signature names it for
+    # types.Omitted with an object of the script. The worker would then hash a text that the program does not hash,
+    # and compute another alias. It would discard the cache entries that the program wrote for the callers of the
+    # function. _module_name and the fingerprint already write __main__ for the worker. A string that holds
+    # __mp_main__, such as a string literal type in the signature, is replaced as well.
+    signature = str(main_sig).replace("__mp_main__", "__main__")
+    options = repr(sorted(((k, _seed_independent(v)) for k, v in (jit_options or {}).items()), key=repr))
     raw = (
-        f"{_module_name(func) or ''}.{func.__qualname__}.{main_sig}."
+        f"{_module_name(func) or ''}.{func.__qualname__}.{signature}."
         f"{_body_fingerprint(func, opaque)}."
-        f"{sorted(((k, _seed_independent(v)) for k, v in (jit_options or {}).items()), key=repr)!r}"
+        f"{options.replace('__mp_main__', '__main__')}"
     ).encode("utf-8")
     safe_name = "".join(c if c.isascii() and c.isalnum() else "_" for c in func.__name__)
     return f"{_ALIAS_PREFIX}{safe_name}_{hashlib.sha256(raw).hexdigest()[:16]}"

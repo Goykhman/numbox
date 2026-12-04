@@ -130,7 +130,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `multiprocessing` started with `spawn`, because the worker imports the script as `__mp_main__`. numba keeps one
   cache entry for a caller of such a function in the program and in its workers. Each process therefore discarded the
   entry that the other had written, with a `StaleProxyCacheWarning`, and compiled the caller again. numbox now names
-  the module `__main__` in both.
+  the module `__main__` in both. It also does so inside the text of the function's signature and of its jit options.
 - The alias of a `@proxy` function or of a `cres` function depended on what the process had compiled before, if the
   function read an attribute that a module stores at the first access through a module-level `__getattr__`. The module
   held the attribute in a run that had compiled another function that reads it, and lacked it in a run that loaded that

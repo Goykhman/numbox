@@ -204,7 +204,8 @@ imports as a module. The alias of a numbox function holds the name of the functi
 compute different aliases for the functions of the file. The entry that one program wrote therefore calls functions
 that the other does not create. With the name in the key, each program finds the entry that it wrote. Python names
 the main script ``__main__``. A worker process that ``multiprocessing`` starts with ``spawn`` imports the script as
-``__mp_main__``, and numbox uses ``__main__`` for it too, so a program and its workers share their entries.
+``__mp_main__``, and numbox uses ``__main__`` for it too, so the name in the key is the same in a program and in its
+workers.
 
 The key of a function that this page describes as cached under numba's key alone can still end with the mark. A
 process that has not imported numbox computes no mark. It therefore finds no entry with the mark, so it does not load

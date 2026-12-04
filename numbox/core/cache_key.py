@@ -451,7 +451,9 @@ def _main_script_name(name):
     ``__mp_main__``. numba keeps one cache index for a function of the script in the program and in its workers. The
     module name that numbox hashes into an alias, puts into a key and writes into the record beside a cache entry is
     therefore the same in both. That holds for the module that defines a function and for a module that the function
-    reads as a value.
+    reads as a value. It does not hold for a module name inside a text that numba or Python writes, such as numba's
+    text of a type. numbox does not replace the name in such a text, except in the text of the signature and in the
+    text of the jit options, where ``_stable_cfunc_alias`` in ``numbox.core.proxy.proxy`` replaces it.
     """
     return "__main__" if type(name) is str and name == "__mp_main__" else name
 

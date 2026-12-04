@@ -296,6 +296,32 @@ def test_a_function_that_reads_the_main_script_as_a_value_has_one_text_in_the_pr
     assert ";globals=[THIS=module(tool)];module_attrs=[THIS.TEN=10.0])" in importer
 
 
+@pytest.mark.parametrize("named", [
+    lambda script: (float64(float64), {"cache": True, "pipeline_class": script.Pipeline}),
+    lambda script: (float64(float64, numba.types.Omitted(script)), None),
+    lambda script: (float64(float64, numba.types.Omitted(script.Pipeline)), None),
+], ids=["a class in a jit option", "the module in the signature", "a class in the signature"])
+def test_a_function_whose_signature_or_jit_options_name_the_main_script_has_one_alias_in_its_workers(named):
+    """The alias does not depend on the name of the main script's module in the signature or in the jit options.
+
+    A worker that ``multiprocessing`` starts with ``spawn`` imports the main script as ``__mp_main__``. numba's text of
+    the signature names the module for ``Omitted`` over the module or over a class of the script. Python's text of the
+    jit options names it for a ``pipeline_class`` that the script defines. numbox hashes both texts into the alias, so
+    it puts ``__main__`` in place of ``__mp_main__`` in each. A program that imports the script as the module ``tool``
+    computes another alias.
+    """
+    from numbox.core.proxy.proxy import _stable_cfunc_alias
+
+    source = "class Pipeline:\n    pass\n\n\ndef f(x):\n    return x + 1.0\n"
+    aliases = []
+    for name in ("__main__", "__mp_main__", "tool"):
+        script = types.ModuleType(name)
+        exec(source, vars(script))  # nosec B102 - a fixed snippet
+        aliases.append(_stable_cfunc_alias(script.f, *named(script)))
+    in_the_program, in_a_worker, in_an_importer = aliases
+    assert in_the_program == in_a_worker != in_an_importer
+
+
 def test_the_attribute_paths_are_what_the_code_reads_on_a_global_or_a_closure_variable():
     """``_attribute_paths`` returns the dotted paths that follow the load of a global or of a closure variable.
 

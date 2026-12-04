@@ -264,11 +264,15 @@ through which callers reach the body. numbox computes the alias from the body's 
 (closure variables, defaults, the globals it reads and the values it reads as attributes of a module, such as
 ``helpers.op``), from the function's module and name, and from its signature and jit options. The same body therefore
 has the same alias in every process. Python names the module of the main script ``__main__``, and a worker process
-that ``multiprocessing`` starts with ``spawn`` imports the script as ``__mp_main__``. numbox uses ``__main__`` in both,
-so a function of the script has one alias in the program and in its workers. A program that imports the script as a
-module computes another alias for the function. Any change to those inputs renames the alias. A
-caller that holds ``.as_func`` as a module-level constant refers to the alias with ``_jit`` appended, and the warning
-then shows that name.
+that ``multiprocessing`` starts with ``spawn`` imports the script as ``__mp_main__``. numbox uses ``__main__`` in both:
+in the names that it writes itself, and wherever numba's text of the signature or Python's text of the jit options
+holds ``__mp_main__``. A function of the script therefore normally has one alias in the program and in its workers. It
+has another alias in a worker if something else that the alias holds differs there. numbox does not replace the name
+in numba's text of a numba type that the function reads, for example. That text names the script's module for
+``types.NamedTupleClass`` of a class of the script, so a function that reads such a type has another alias in a
+worker. A program that imports the script as a module computes another alias for the function. Any change to those
+inputs renames the alias. A caller that holds ``.as_func`` as a module-level constant refers to the alias with ``_jit``
+appended, and the warning then shows that name.
 
 numba's cache key for a caller :ref:`does not include the callees <cache_key_leaves_out>`, so numbox checks each cache
 entry as numba loads it, and discards and recompiles an entry that refers to an alias this process has not registered.
@@ -472,11 +476,12 @@ way, because its key holds no global. If you change such a value, delete the cac
 compares the values that the two functions, and the functions that they call, read by a bare name or directly on a
 module, as in ``helpers.K``. It also compares each plain Python function that they call, if the function has no
 fingerprint and has an ``@overload`` of your own. It compares a ``@register_jitable`` function without a fingerprint in
-the same way, if one of the options has no fingerprint, such as a function passed as ``inline``. It does not detect two
-functions that differ only in a value that they read in another way, for example after the code has stored the module in
-a local variable. A ``@guvectorize`` function, a ``@stencil`` function and a jitclass are the exceptions: numbox
-compares them after the code has stored the module in a local variable too. It also does not detect two functions that
-differ only in the ``@overload`` implementation of a plain function with a fingerprint, or only in such an option of a
+the same way, if one of the options has no fingerprint, such as a function passed as ``inline``. numbox compares only
+some kinds of value that the two functions read in another way, for example after the code has stored the module in a
+local variable. Among those kinds are a ``@guvectorize`` function, a ``@stencil`` function, a jitclass, an
+``@intrinsic`` function and a ctypes function pointer. numbox does not detect two functions that differ only in a value
+of another kind that they read in such a way, for example a class. It also does not detect two functions that differ
+only in the ``@overload`` implementation of a plain function with a fingerprint, or only in such an option of a
 ``@register_jitable`` function with a fingerprint. The same holds for two functions that differ only in the code of two
 pipeline classes with one name in one module.
 
@@ -510,8 +515,7 @@ function whose code reads the variable. An element of a tuple or a list is shown
 and an attribute of a module is shown with its name, as in ``helpers.op``. Because the record names the variable, numbox
 also discards the entry after two globals have exchanged their functions. It does the same after a global that held a
 numbox function is bound to a jitted function that calls the same numbox function. A function of the main script is
-named with ``__main__``, even in a worker process that ``multiprocessing`` starts with ``spawn``. The record is
-therefore the same in the program and in its workers.
+named with ``__main__``, even in a worker process that ``multiprocessing`` starts with ``spawn``.
 
 A module that defines a module-level ``__getattr__`` can store an attribute when the attribute is first read. What
 such a module holds then depends on what the process has run before. numbox reads only the attributes of such a module

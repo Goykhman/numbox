@@ -1800,10 +1800,11 @@ def test_a_cached_caller_follows_a_function_that_a_lazy_package_provides(tmp_pat
     assert (again["STATS"], again["RESULT"], again["WARNINGS"]) == ("served", "2.0", ""), again
 
 
-def _write_main_script_scenario(tmp_path, expression="x + 10.0"):
+def _write_main_script_scenario(tmp_path, expression="x + 10.0", options='{"cache": True}'):
     """Write ``tool.py``, which defines a proxied function and a cached caller of it, and ``importer.py``.
 
-    The proxied function returns ``expression``. The global ``THIS`` of ``tool.py`` holds the module itself.
+    The proxied function returns ``expression`` and compiles with the jit options ``options``. The global ``THIS`` of
+    ``tool.py`` holds the module itself, and ``Pipeline`` is a pipeline class that ``tool.py`` defines.
 
     ``tool.py`` reports the name of its module, the alias of the proxied function, the caller's result and whether
     numba loaded the caller from the cache. When ``tool.py`` runs as a script with ``WORKER`` set, it reports once
@@ -1822,12 +1823,20 @@ def _write_main_script_scenario(tmp_path, expression="x + 10.0"):
         import sys
 
         from numba import njit
+        from numba.core.compiler import CompilerBase, DefaultPassBuilder
         from numba.core.types import float64
 
         from numbox.core.proxy.proxy import proxy
 
         THIS = sys.modules[__name__]
         TEN = 10.0
+
+
+        class Pipeline(CompilerBase):
+            def define_pipelines(self):
+                manager = DefaultPassBuilder.define_nopython_pipeline(self.state)
+                manager.finalize()
+                return [manager]
 
 
         @proxy(float64(float64), jit_options={"cache": True})
@@ -1853,14 +1862,19 @@ def _write_main_script_scenario(tmp_path, expression="x + 10.0"):
                     print(pool.apply(report, (1.0,)), flush=True)
             if os.environ.get("TWICE"):
                 import importer  # noqa: F401
-    ''').lstrip("\n").replace("return x + 10.0", f"return {expression}"), encoding="utf-8")
+    ''').lstrip("\n").replace("return x + 10.0", f"return {expression}").replace('{"cache": True}', options),
+        encoding="utf-8")
     importer = tmp_path / "importer.py"
     importer.write_text("import tool\n\nprint(tool.report(1.0), flush=True)\n", encoding="utf-8")
     return script, importer
 
 
-@pytest.mark.parametrize("expression", ["x + 10.0", "x + THIS.TEN"], ids=["reads nothing", "reads its own module"])
-def test_a_function_of_the_main_script_keeps_its_alias_and_its_cache_entries_in_a_worker(tmp_path, expression):
+@pytest.mark.parametrize("expression, options", [
+    ("x + 10.0", '{"cache": True}'),
+    ("x + THIS.TEN", '{"cache": True}'),
+    ("x + 10.0", '{"cache": True, "pipeline_class": Pipeline}'),
+], ids=["reads nothing", "reads its own module", "names a class of the script in a jit option"])
+def test_a_function_of_the_main_script_keeps_its_alias_and_its_cache_entries_in_a_worker(tmp_path, expression, options):
     """A proxied function of the main script and its cached caller serve the program and its ``spawn`` workers.
 
     Python names the module of a script ``__main__``, even when ``python -m`` runs it. A worker that ``multiprocessing``
@@ -1873,8 +1887,13 @@ def test_a_function_of_the_main_script_keeps_its_alias_and_its_cache_entries_in_
     holds the module. numbox reads the name of such a module in three places: for the text of the global, for the
     module whose attributes it reads, and for the module that the attribute ``THIS`` holds. It uses ``__main__`` for
     the worker in each.
+
+    In the last row, the function compiles with a pipeline class that the script defines. Python's text of that
+    option names the module of the class. numbox hashes the text into the alias, so it puts ``__main__`` in place of
+    ``__mp_main__`` in that text as well. numbox compiles such a function without an on-disk cache. Its caller is
+    cached.
     """
-    script, _importer = _write_main_script_scenario(tmp_path, expression)
+    script, _importer = _write_main_script_scenario(tmp_path, expression, options)
     env = _probe_env(tmp_path, "nbcache")
     first = _run_probe(script, env)
     assert first.returncode == 0, _report(first)
