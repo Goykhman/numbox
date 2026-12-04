@@ -347,7 +347,9 @@ def _compile_body(func, sig, jit_options, alias, opaque):
     without the cache. It also empties the cache index of ``func``, which removes the entry. A later process can
     create the two bodies in the other order, and it would otherwise load the entry for the other body. The index
     also holds the entries of the other bodies that share the source lines of ``func``, such as the other products of
-    a factory. numba compiles those again in each process that creates the two bodies.
+    a factory. numba compiles those again in each process that creates the two bodies. The function marks the
+    dispatcher that it compiles without the cache, and :func:`~numbox.core.cache_key.explain_cache_key` names the
+    shared entry in its error for that dispatcher.
 
     A process detects the second body only when it creates that body. At that point, the first body has already loaded
     an entry if the index held one, and a process that created only the other body can have saved it.
@@ -359,6 +361,8 @@ def _compile_body(func, sig, jit_options, alias, opaque):
         FunctionCache(func).flush()
     with _keyed(func, alias):
         func_jit = njit(sig, **options)(func)
+    if options is not jit_options:
+        func_jit._numbox_shares_cache_entry = True
     # A body with other values can get the slot while this body compiles: in another thread, or in a decoration that
     # the compile itself runs. This body has then saved its entry after that body emptied the index.
     if slot is not None and options.get("cache") and _CACHED_BODIES[slot] is None:

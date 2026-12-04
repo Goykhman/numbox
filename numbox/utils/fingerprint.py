@@ -53,7 +53,7 @@ from numba.np.ufunc.dufunc import DUFunc
 from numba.np.ufunc.gufunc import GUFunc
 from numba.stencils.stencil import StencilFunc
 
-from numbox.core.cache_key import _ADDRESS, _module_name
+from numbox.core.cache_key import _ADDRESS, _main_script_name, _module_name
 from numbox.core.configurations import jit_options as _default_jit_options
 
 
@@ -217,7 +217,9 @@ def _canon_value(value: Any, seen: set[int], fold_named: bool | str = False) -> 
         # A member of an enum. A member that is also an int or a str has the text of its repr, above.
         return f"enummember({type(value).__qualname__}.{value.name}={_canon_value(value.value, seen, fold_named)})"
     if isinstance(value, ModuleType):
-        return f"module({value.__name__})"
+        # A spawn worker imports the main script as __mp_main__. The text names the script __main__ there too, so a
+        # function that reads its own module as a value has one text in the program and in its workers.
+        return f"module({_main_script_name(value.__name__)})"
     if isinstance(value, Dispatcher):
         proxy_alias = getattr(value, "_numbox_proxy_alias", None)
         if proxy_alias is not None and proxy_alias not in _ABSENT_ALIASES:
@@ -911,7 +913,11 @@ def _fingerprint_module_attrs(referenced: set[str], namespace: dict, seen: set[i
     or ``numpy.strings.add``, is not folded. It is the same in every process, and folding it would make the text
     depend on which submodules are loaded. A submodule that its own package holds, such as ``numpy.linalg`` or
     ``numpy.strings``, is not folded either. A package holds a submodule only in a process that has loaded it, so
-    folding it would make the text depend on the loaded submodules as well.
+    folding it would make the text depend on the loaded submodules as well. A module that holds itself is not folded
+    either, as the main script does after ``THIS = sys.modules[__name__]``. The function decides each of these cases
+    from the names of the two modules. It reads the name of the main script as ``__main__`` in both, as
+    :func:`~numbox.core.cache_key._main_script_name` gives it. A ``spawn`` worker imports the script as
+    ``__mp_main__``, and it therefore folds what the program folds.
 
     The third kind is a numba type or a NumPy dtype object, such as ``numba.float32`` or ``np.dtype("float32")``.
     numba compiles in the type that it stands for, and the function folds the text that ``_held_type_text`` gives it,
@@ -983,7 +989,7 @@ def _fingerprint_module_attrs(referenced: set[str], namespace: dict, seen: set[i
             return
         mods_seen.add(id(mod))
         mod_dict = getattr(mod, "__dict__", {})
-        holder = mod_dict["__name__"] if "__name__" in mod_dict else None
+        holder = _main_script_name(mod_dict["__name__"]) if "__name__" in mod_dict else None
         direct = reads.get(id(mod), ())
         needs_text = (fold_named == _FOLD_NAMED_FOR_ALIAS
                       and not (type(holder) is str and _in_supplied_package(holder)))
@@ -1006,7 +1012,7 @@ def _fingerprint_module_attrs(referenced: set[str], namespace: dict, seen: set[i
                 # attribute.
                 if fold_named:
                     held_dict = getattr(value, "__dict__", {})
-                    held = held_dict["__name__"] if "__name__" in held_dict else None
+                    held = _main_script_name(held_dict["__name__"]) if "__name__" in held_dict else None
                     if type(held) is str and not _is_held_by_its_own_package(holder, held):
                         attrs.append(f"{prefix}.{attr}=module({held})")
                 _walk(f"{prefix}.{attr}", value)

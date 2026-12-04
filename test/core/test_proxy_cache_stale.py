@@ -1800,8 +1800,10 @@ def test_a_cached_caller_follows_a_function_that_a_lazy_package_provides(tmp_pat
     assert (again["STATS"], again["RESULT"], again["WARNINGS"]) == ("served", "2.0", ""), again
 
 
-def _write_main_script_scenario(tmp_path):
+def _write_main_script_scenario(tmp_path, expression="x + 10.0"):
     """Write ``tool.py``, which defines a proxied function and a cached caller of it, and ``importer.py``.
+
+    The proxied function returns ``expression``. The global ``THIS`` of ``tool.py`` holds the module itself.
 
     ``tool.py`` reports the name of its module, the alias of the proxied function, the caller's result and whether
     numba loaded the caller from the cache. When ``tool.py`` runs as a script with ``WORKER`` set, it reports once
@@ -1817,11 +1819,15 @@ def _write_main_script_scenario(tmp_path):
         """
         import multiprocessing
         import os
+        import sys
 
         from numba import njit
         from numba.core.types import float64
 
         from numbox.core.proxy.proxy import proxy
+
+        THIS = sys.modules[__name__]
+        TEN = 10.0
 
 
         @proxy(float64(float64), jit_options={"cache": True})
@@ -1847,13 +1853,14 @@ def _write_main_script_scenario(tmp_path):
                     print(pool.apply(report, (1.0,)), flush=True)
             if os.environ.get("TWICE"):
                 import importer  # noqa: F401
-    ''').lstrip("\n"), encoding="utf-8")
+    ''').lstrip("\n").replace("return x + 10.0", f"return {expression}"), encoding="utf-8")
     importer = tmp_path / "importer.py"
     importer.write_text("import tool\n\nprint(tool.report(1.0), flush=True)\n", encoding="utf-8")
     return script, importer
 
 
-def test_a_function_of_the_main_script_keeps_its_alias_and_its_cache_entries_in_a_worker(tmp_path):
+@pytest.mark.parametrize("expression", ["x + 10.0", "x + THIS.TEN"], ids=["reads nothing", "reads its own module"])
+def test_a_function_of_the_main_script_keeps_its_alias_and_its_cache_entries_in_a_worker(tmp_path, expression):
     """A proxied function of the main script and its cached caller serve the program and its ``spawn`` workers.
 
     Python names the module of a script ``__main__``, even when ``python -m`` runs it. A worker that ``multiprocessing``
@@ -1861,8 +1868,13 @@ def test_a_function_of_the_main_script_keeps_its_alias_and_its_cache_entries_in_
     them. numbox therefore uses ``__main__`` for the worker in the alias, in the key and in the record beside the
     caller's entry. With ``__mp_main__`` in any of them, the worker would discard the entry that the program wrote. The
     later runs are strict, so numbox would raise ``StaleProxyCacheError`` in place of discarding an entry.
+
+    In the row ``reads its own module``, the function reads the script's own module as a value, through a global that
+    holds the module. numbox reads the name of such a module in three places: for the text of the global, for the
+    module whose attributes it reads, and for the module that the attribute ``THIS`` holds. It uses ``__main__`` for
+    the worker in each.
     """
-    script, _importer = _write_main_script_scenario(tmp_path)
+    script, _importer = _write_main_script_scenario(tmp_path, expression)
     env = _probe_env(tmp_path, "nbcache")
     first = _run_probe(script, env)
     assert first.returncode == 0, _report(first)

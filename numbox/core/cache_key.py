@@ -288,7 +288,8 @@ def explain_cache_key(func) -> dict:
     different keys.
 
     Raises ``ValueError`` if numbox does not key ``func``'s cache, or if numbox compiles ``func`` without an on-disk
-    cache.
+    cache. numbox compiles a ``cres`` function or the body of a ``@proxy`` function without one if another function of
+    the process has the same alias and the same cache entry. The message then names that cause.
     """
     func = getattr(func, "_numbox_dispatcher", func)
     cache = getattr(func, "_cache", None)
@@ -299,6 +300,13 @@ def explain_cache_key(func) -> dict:
             raise ValueError(
                 f"{func!r} is the wrapper of a @proxy function, which numbox compiles in every process without an "
                 "on-disk cache; if its body is cached, pass the function's .as_func to see the key of its body"
+            )
+        # numbox.core.proxy.proxy._compile_body sets the mark on a body that it compiles without the cache for this
+        # cause. Such a body was declared with cache=True, so the advice of the general message would be wrong.
+        if getattr(func, "_numbox_shares_cache_entry", False):
+            raise ValueError(
+                f"{func!r} compiles without an on-disk cache: another function of this process has the same alias and "
+                "the same cache entry, and it differs in a value that the alias leaves out"
             )
         raise ValueError(
             f"{func!r} has no cache numbox keys: it is cached without numbox's part of the key, or not cached; "
@@ -436,16 +444,21 @@ def _warn_uncached(cache, exc):
     )
 
 
-def _module_name(func):
-    """Return the name of the module that defines ``func``, with ``__main__`` in place of ``__mp_main__``.
+def _main_script_name(name):
+    """Return ``name``, the name of a module, with ``__main__`` in place of ``__mp_main__``.
 
     A worker process that ``multiprocessing`` starts with ``spawn`` imports the program's main script as
     ``__mp_main__``. numba keeps one cache index for a function of the script in the program and in its workers. The
     module name that numbox hashes into an alias, puts into a key and writes into the record beside a cache entry is
-    therefore the same in both.
+    therefore the same in both. That holds for the module that defines a function and for a module that the function
+    reads as a value.
     """
-    name = getattr(func, "__module__", None)
     return "__main__" if type(name) is str and name == "__mp_main__" else name
+
+
+def _module_name(func):
+    """Return the name of the module that defines ``func``, as :func:`_main_script_name` gives it."""
+    return _main_script_name(getattr(func, "__module__", None))
 
 
 # The last element of the key of a function that reaches a numbox function. The element before it is the name of the

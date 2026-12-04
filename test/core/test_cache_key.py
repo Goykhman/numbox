@@ -543,6 +543,35 @@ def test_a_flag_with_no_stable_form_compiles_uncached_with_a_warning():
         explain_cache_key(counts)
 
 
+_Pair = collections.namedtuple("_Pair", "a b")
+
+
+def _first_of_a_pair(x):
+    return _Pair(x, 2.0 * x).a
+
+
+def test_explain_cache_key_names_the_cause_for_a_function_that_shares_its_cache_entry(monkeypatch):
+    """``explain_cache_key`` names the shared cache entry of a function that numbox compiled without a cache.
+
+    The two ``cres`` functions have one source and differ only in the named tuple class that a global holds. The alias
+    leaves such a class out, so the two have one alias and one cache entry, and numbox compiles the second without
+    numba's cache. The error for the second names that cause. It does not advise ``cache=True``, which the function
+    was declared with. A ``cres`` function that was declared without a cache keeps the general error.
+    """
+    signature = numba.float64(numba.float64)
+    first = highlevel.cres(signature, cache=True)(_first_of_a_pair)
+    monkeypatch.setattr(sys.modules[__name__], "_Pair", collections.namedtuple("_Pair", "b a"))
+    second = highlevel.cres(signature, cache=True)(_first_of_a_pair)
+    assert (first(1.0), second(1.0)) == (1.0, 2.0)
+    assert explain_cache_key(first)["alias"].startswith("numbox_")
+    shared = "compiles without an on-disk cache: another function of this process has the same alias and the same cache"
+    with pytest.raises(ValueError, match=shared) as raised:
+        explain_cache_key(second)
+    assert "cache=True" not in str(raised.value)
+    with pytest.raises(ValueError, match="has no cache numbox keys"):
+        explain_cache_key(highlevel.cres(signature)(_first_of_a_pair))
+
+
 def test_explain_cache_key_lists_the_parts():
     parts = explain_cache_key(_keyed_for_settings)
     assert set(parts) == {"numbox", "flags", "settings"}

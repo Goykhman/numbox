@@ -295,7 +295,10 @@ directory.
 cache, with the reason that the ``UncachedWarning`` gives, as described in
 `If numbox warns that a function is not cached`_. It also raises a ``ValueError`` for a function whose cache is
 disabled. numbox disables a function's cache when ``Dispatcher.recompile`` cannot empty the function's index in a
-read-only cache directory (:ref:`If the cache directory is read-only at run time <read_only_cache_directory>`).
+read-only cache directory (:ref:`If the cache directory is read-only at run time <read_only_cache_directory>`). It also
+raises a ``ValueError`` for a ``cres`` function, or for the ``.as_func`` of a ``@proxy`` function, that numbox compiled
+without numba's cache because another function of the process has the same alias and the same cache entry
+(:ref:`If numbox warns of an alias collision <proxy_alias_collision>`). The message names that cause.
 
 Deleting a function's cache files
 +++++++++++++++++++++++++++++++++

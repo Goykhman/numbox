@@ -117,7 +117,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   attribute held the only value in which they differed, and the alias leaves that value out. A class of your own is such
   a value. The second ran the code that numba had compiled for the first. numbox now compiles the second without numba's
   cache. It also empties the cache index of the function, so a process that creates the two in the other order does not
-  load the entry of one for the other.
+  load the entry of one for the other. `explain_cache_key` raises a `ValueError` that names the shared entry for the
+  second.
 - A `@proxy` function of a file that one program ran as its main script could run the body that another program had
   compiled from the same file as an imported module. The two programs compute different aliases for the function, and
   numba keeps one cache entry for the function's wrapper in both. numba imports the module of an entry that it loads.

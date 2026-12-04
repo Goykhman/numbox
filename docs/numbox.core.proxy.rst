@@ -321,8 +321,9 @@ two bodies in the other order, and it would otherwise load the entry of the firs
 holds the entries of the other bodies defined at the same source lines, such as the other products of a factory. numba
 compiles those again in every process that creates the two bodies. Two bodies that differ in a value that each captures
 have a key each, and numba caches both. numbox treats two cached :func:`~numbox.utils.highlevel.cres` functions in the
-same way, without a warning. A caller that holds ``.as_func`` as a module-level constant is treated differently, as `If
-two functions share an alias`_ explains.
+same way, without a warning. :func:`~numbox.core.cache_key.explain_cache_key` raises a ``ValueError`` that names the
+shared entry for a function that numbox compiled without numba's cache for this reason. A caller that holds
+``.as_func`` as a module-level constant is treated differently, as `If two functions share an alias`_ explains.
 
 The same warning can also report a ``proxy_if_available`` symbol whose availability differs between two decorations in
 the same process; the message says which body callers reach.
@@ -473,9 +474,11 @@ module, as in ``helpers.K``. It also compares each plain Python function that th
 fingerprint and has an ``@overload`` of your own. It compares a ``@register_jitable`` function without a fingerprint in
 the same way, if one of the options has no fingerprint, such as a function passed as ``inline``. It does not detect two
 functions that differ only in a value that they read in another way, for example after the code has stored the module in
-a local variable. Nor does it detect two functions that differ only in the ``@overload`` implementation of a plain
-function with a fingerprint, or only in such an option of a ``@register_jitable`` function with a fingerprint. The same
-holds for two functions that differ only in the code of two pipeline classes with one name in one module.
+a local variable. A ``@guvectorize`` function, a ``@stencil`` function and a jitclass are the exceptions: numbox
+compares them after the code has stored the module in a local variable too. It also does not detect two functions that
+differ only in the ``@overload`` implementation of a plain function with a fingerprint, or only in such an option of a
+``@register_jitable`` function with a fingerprint. The same holds for two functions that differ only in the code of two
+pipeline classes with one name in one module.
 
 .. _proxy_rebound_global:
 

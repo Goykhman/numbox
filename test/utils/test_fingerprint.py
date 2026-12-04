@@ -273,6 +273,29 @@ def test_a_function_of_the_main_script_has_one_module_name_in_the_program_and_in
         assert "(__main__:f;" in script and "(tool:f;" in importer
 
 
+@pytest.mark.parametrize("fold_named", [True, _FOLD_NAMED_FOR_DIGEST, _FOLD_NAMED_FOR_ALIAS])
+def test_a_function_that_reads_the_main_script_as_a_value_has_one_text_in_the_program_and_in_its_workers(fold_named):
+    """A function of the main script that reads the script's own module has one text in the program and in a worker.
+
+    The global ``THIS`` of the script holds the module of the script, which a ``spawn`` worker names ``__mp_main__``.
+    numbox reads the name of that module in three places, and it uses ``__main__`` for the worker in each. The first
+    is the text of the global. The other two decide whether the text holds the attribute ``THIS`` of the module: the
+    name of the module that holds the attribute and the name of the module that the attribute holds. The attribute
+    holds its own module, so the text leaves it out in the program, and it must leave it out in the worker too. A
+    program that imports the script as the module ``tool`` computes another text.
+    """
+    texts = []
+    for name in ("__main__", "__mp_main__", "tool"):
+        module = types.ModuleType(name)
+        module.THIS, module.TEN = module, 10.0
+        exec("def f(x):\n    return x + THIS.TEN\n", vars(module))  # nosec B102 - a fixed snippet
+        texts.append(_fingerprint_function(module.f, set(), fold_named))
+    script, worker, importer = texts
+    assert script == worker != importer
+    assert ";globals=[THIS=module(__main__)];module_attrs=[THIS.TEN=10.0])" in script
+    assert ";globals=[THIS=module(tool)];module_attrs=[THIS.TEN=10.0])" in importer
+
+
 def test_the_attribute_paths_are_what_the_code_reads_on_a_global_or_a_closure_variable():
     """``_attribute_paths`` returns the dotted paths that follow the load of a global or of a closure variable.
 
