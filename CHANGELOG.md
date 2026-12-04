@@ -14,8 +14,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   function, or a function that it calls, reads it: through a module, as in `helpers.op(x)`, or by a bare name, in a
   global, a closure variable or a default. It also holds a NumPy dtype object that the function reads through a module.
   For a `@guvectorize` function, a `@stencil` function and a jitclass that the function calls, it holds the code of the
-  kernel or of each method, and what that code reads. It still leaves out a class of your own, such as a named tuple,
-  and the fields of a jitclass. The alias of a function that reads a value that the alias now holds therefore changes
+  kernel or of each method, and what that code reads. It still leaves out a class of your own, such as a named tuple.
+  It also leaves out the arguments of `@guvectorize` and of `@stencil`, such as the layout, `fastmath` and `cval`, and
+  the fields of a jitclass. The alias of a function that reads a value that the alias now holds therefore changes
   with this release, and so does the alias of each of numbox's own bindings. numbox repairs
   each cached `numba.njit` caller of such a function once, with a `StaleProxyCacheWarning`. A cached caller that is a
   keyed function, such as another `@proxy` function, compiles once more without a warning, as it does after every
@@ -100,10 +101,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   was read by a function that each of the two calls. The alias now holds such a value, so each function has an alias and
   a cache entry of its own.
 - A cached `@proxy` function or `cres` function kept its alias and its cache entry after a change to a `@guvectorize`
-  function, a `@stencil` function or a method of a jitclass that it calls. Such a change is an edit to that function in
-  another file, or a new value of a global that it reads, as in `K = math.cos` after `K = math.sin`. A later run could
-  then load the entry and run the code that the earlier run had compiled. The alias now holds the code of such a
-  function and what the code reads, so the function has another alias and another cache entry after the change.
+  function, a `@stencil` function or a method of a jitclass that it calls. Such a change is an edit to the code of that
+  function in another file, or a new value of a global that it reads, as in `K = math.cos` after `K = math.sin`. A later
+  run could then load the entry and run the code that the earlier run had compiled. The alias now holds the code of such
+  a function and what the code reads, so the function has another alias and another cache entry after the change.
 - Two `@proxy` functions or `cres` functions shared one alias if they differed only in the order of the fields of a
   named tuple that each reads. An example is a body that reads `CFG.a`, with `CFG` built as `Pair(1.0, 2.0)` from a
   class with the fields `a b` for one function and `b a` for the other. They also shared one alias if they differed only

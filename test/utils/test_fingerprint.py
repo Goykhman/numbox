@@ -1827,6 +1827,52 @@ def test_for_an_alias_the_weaker_fingerprint_walks_each_function_that_numba_link
     assert f"helper={placeholder}" in weaker and "builtin(math.sin)" not in weaker and weaker_left_out == [sine]
 
 
+def _linked_reader(kind, scale, op):
+    """Return a ``@guvectorize`` function, a ``@stencil`` function or a jitclass whose code reads ``cfg.SCALE``.
+
+    ``cfg`` is a module that holds ``scale``. The code also calls a jitted helper that calls ``op`` and reads a named
+    tuple class, so the helper has no text.
+    """
+    from numba.experimental import jitclass
+
+    cfg = types.ModuleType("cfg")
+    cfg.SCALE = scale
+    names = {"cfg": cfg, "step": njit(_make("def f(x):\n    return P(OP(x), x).a\n", OP=op, P=_LINKED_PAIR))}
+    if kind == "guvectorize":
+        return guvectorize("(n)->(n)")(_make("def f(x, out):\n    out[0] = step(x[0]) * cfg.SCALE\n", **names))
+    if kind == "stencil":
+        return stencil(_make("def f(a):\n    return step(a[0]) * cfg.SCALE\n", **names))
+    exec(textwrap.dedent("""
+        class Op:
+            def __init__(self):
+                pass
+
+            def apply(self, x):
+                return step(x) * cfg.SCALE
+    """), names)  # nosec B102 - a fixed test snippet
+    return jitclass([])(names["Op"])
+
+
+@pytest.mark.parametrize("kind", ["guvectorize", "stencil", "jitclass"])
+def test_for_an_alias_a_linked_function_keeps_its_module_attributes_and_its_helpers(kind):
+    """With ``for_alias``, the text holds what a linked function reads through a module and what its helper reads.
+
+    The kernel of a ``@guvectorize`` or ``@stencil`` function, or the method of a jitclass, reads ``cfg.SCALE`` and
+    calls a jitted helper without a text. The walk enters the linked function as it enters the body: it folds the
+    attributes that the function reads on a module, and it enters the helpers of the function. Two bodies whose linked
+    functions differ only in the value of ``cfg.SCALE`` therefore have two texts. Two bodies whose linked functions
+    differ only in the function that the helper calls have two texts as well.
+    """
+    def text_of(scale, op):
+        body = _make("def f(x):\n    return helper(x)\n", helper=_linked_reader(kind, scale, op))
+        return _fingerprint_function_best_effort(body, [], fold_module_attrs=True, for_alias=True)
+
+    text = text_of(1.0, math.sin)
+    assert "cfg.SCALE=" in text and "OP=builtin(math.sin)" in text
+    assert text == text_of(1.0, math.sin)
+    assert text != text_of(3.0, math.sin) and text != text_of(1.0, math.cos)
+
+
 def test_for_an_alias_a_linked_function_that_the_walk_meets_twice_is_walked_once():
     """The Python function of a ``@guvectorize`` function and of a jitted helper is walked once if it is one function.
 

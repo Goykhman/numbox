@@ -456,9 +456,11 @@ function, it is the options that ``@register_jitable`` was given. The alias does
 ``@overload`` that you wrote for a plain Python function.
 
 For a ``@guvectorize`` function, a ``@stencil`` function and a jitclass that the body calls, the alias holds the code of
-the kernel or of each method, and what that code reads. An edit to such a function in another file therefore gives the
-body another alias and another cache entry. The alias does not hold how numba compiles the value itself: the layout and
-the signatures of a ``@guvectorize`` function, the options of a ``@stencil`` function, or the fields of a jitclass.
+the kernel or of each method, and what that code reads. An edit to the code of such a function in another file therefore
+gives the body another alias and another cache entry. The alias does not hold how numba compiles the value itself. For a
+``@guvectorize`` function, it leaves out the signatures, the layout and the options that the decorator was given, such
+as ``fastmath``. For a ``@stencil`` function, it leaves out the options, such as ``cval``. For a jitclass, it leaves out
+the fields.
 
 numbox detects a shared alias only in a process that creates both functions, and only when the process creates the
 second. Two cached functions can differ only in a value that the alias leaves out and that a global or a module
