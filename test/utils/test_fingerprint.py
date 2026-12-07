@@ -606,6 +606,42 @@ def test_a_jitted_function_of_a_library_read_directly_adds_nothing_only_while_it
         ";module_attrs=[clock.monotonic_ns=named(numbox.utils.lowlevel.array_data_p)])")
 
 
+def test_a_function_that_numpy_compiles_with_cython_has_a_name(monkeypatch):
+    """``numpy.random.seed`` and ``numpy.random.default_rng`` are functions that NumPy compiles with Cython.
+
+    numba compiles a call of such a function by the function's identity, from an implementation of its own, as it does
+    for ``numpy.sum``. The walk therefore folds the module and name of one that a module attribute holds. Without the
+    name, ``helpers.op`` gives one text while it holds ``seed`` and while it holds ``default_rng``, and a later run
+    loads the code that an earlier run compiled for the other function. NumPy holds each function under the function's
+    own name, so a direct read adds nothing until a program assigns to the name.
+    """
+    seed, default_rng, ranf = np.random.seed, np.random.default_rng, np.random.ranf
+    assert type(seed) is type(default_rng) and type(seed) not in (types.FunctionType, types.BuiltinFunctionType)
+    assert _named_value_text(seed) == "named(numpy.random.seed)"
+    assert _named_value_text(default_rng) == "named(numpy.random.default_rng)"
+    helpers = types.ModuleType("helpers")
+    through_module = _make("def f(n):\n    return helpers.op(n)\n", helpers=helpers)
+    direct = _make("def f(n):\n    return np.random.seed(n)\n", np=np)
+    for mode in (True, _FOLD_NAMED_FOR_ALIAS):
+        for op in (seed, default_rng):
+            helpers.op = op
+            assert _fingerprint_function(through_module, set(), mode).endswith(
+                f";module_attrs=[helpers.op=named(numpy.random.{op.__name__})])")
+        assert "module_attrs" not in _fingerprint_function(direct, set(), mode)
+        with monkeypatch.context() as patched:
+            patched.setattr(np.random, "seed", ranf)
+            assert _fingerprint_function(direct, set(), mode).endswith(
+                ";module_attrs=[np.random.seed=named(numpy.random.ranf)])")
+    # For an alias, such a function in a global has a name as well.
+    for op in (seed, default_rng):
+        by_name = _make("def f(n):\n    return op(n)\n", op=op)
+        assert f"op=named(numpy.random.{op.__name__})" in _fingerprint_function(by_name, set(), _FOLD_NAMED_FOR_ALIAS)
+    # A function of this type has a name only while its own module holds it under its own name.
+    with monkeypatch.context() as patched:
+        patched.setattr(np.random, "seed", ranf)
+        assert _named_value_text(seed) is None
+
+
 def test_a_library_function_without_a_name_that_the_code_reads_directly_has_no_fingerprint(monkeypatch):
     """After ``math.erf, math.erfc = math.erfc, math.erf`` neither function has a name.
 

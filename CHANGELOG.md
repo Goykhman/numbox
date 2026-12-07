@@ -185,6 +185,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   after, and its code was cached once for each fingerprint. From a module of NumPy, numba, numbox or the standard
   library, numbox now follows a name into another module only if the function uses the name as an attribute name, as
   `linalg` in `np.linalg`. It no longer follows a name that the function only loads as a global, as `np`.
+- A struct method, a `compile_kernel` formula, a derive or a `digest` callback kept its cached code after a module
+  attribute that it reads changed from one function of `numpy.random` to another, if NumPy compiles both with Cython.
+  `numpy.random.seed`, `numpy.random.default_rng`, `numpy.random.ranf` and `numpy.random.sample` are such functions. A
+  formula that calls `helpers.op(3)` therefore returned the result of an earlier run after `helpers.op` changed from
+  `numpy.random.seed` to `numpy.random.default_rng`. A cached `@proxy` function or `cres` function with such a body ran
+  the code of the earlier run in the same way. The fingerprint left such a function out. It now holds the module and
+  name of the function, as it does for the other functions of NumPy. The alias of a `@proxy` function or of a `cres`
+  function whose body reads such a function, as in `np.random.seed(n)`, changes with this release, and numbox repairs
+  its cached callers as the first entry under Changed describes.
 - A cached `@proxy` function or `cres` function kept its alias and its cache entry after a change to a `@guvectorize`
   function, a `@stencil` function or a method of a jitclass that it calls. Such a change is an edit to the code of that
   function in another file, or a new value of a global that it reads, as in `K = math.cos` after `K = math.sin`. A later

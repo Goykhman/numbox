@@ -310,6 +310,12 @@ def _canon_value(value: Any, seen: set[int], fold_named: bool | str = False) -> 
 # function. An earlier NumPy defines it as a plain Python function, and this name is then the function type.
 _ARRAY_FUNCTION_TYPE = type(np.sum)
 
+# The type of a function that NumPy compiles with Cython, such as numpy.random.default_rng or numpy.random.seed. Cython
+# defines the type in a module that is named after the version of Cython, so the type is read from such a function.
+# If a program has replaced numpy.random.default_rng before numbox is imported, this name holds another type, and the
+# walk has no text for a function that NumPy compiles with Cython.
+_CYTHON_FUNCTION_TYPE = type(np.random.default_rng)
+
 # These are the top-level packages whose functions and classes numba compiles from an implementation that numba or
 # numbox supplies. numba does not compile the value's own body. numba discards a cache index that another version of
 # numba wrote. numbox's version is part of the key of every entry that numbox caches. An entry that one implementation
@@ -392,17 +398,18 @@ def _is_supplied(value: Any) -> bool:
     """Return whether ``value`` is a function or a class of NumPy, numba, numbox or the standard library.
 
     ``value`` qualifies if it meets two conditions. It is a plain Python function, a method bound to an object, a
-    NumPy function that is not a ufunc, or a class whose type is ``type``. ``_in_supplied_package`` accepts the module
-    that ``_home_of`` returns for it. ``numpy.sum``, ``numpy.ones``, ``numpy.float32``, ``numba.carray``,
-    ``heapq.nlargest``, ``random.gauss`` and ``float`` qualify. numba compiles a call of such a value from an
-    implementation that numba or numbox supplies, so the value's own body does not affect the compiled code. A
-    function or a class of any other package does not qualify, and neither does a class with another metaclass, such
-    as an enum.
+    NumPy function that is not a ufunc, a function that NumPy compiles with Cython, or a class whose type is ``type``.
+    ``_in_supplied_package`` accepts the module that ``_home_of`` returns for it. ``numpy.sum``, ``numpy.ones``,
+    ``numpy.random.seed``, ``numpy.float32``, ``numba.carray``, ``heapq.nlargest``, ``random.gauss`` and ``float``
+    qualify. numba compiles a call of such a value from an implementation that numba or numbox supplies, so the value's
+    own body does not affect the compiled code. A function or a class of any other package does not qualify, and
+    neither does a class with another metaclass, such as an enum.
 
     The tests are on the exact type, as in ``_named_value_text``.
     """
     kind = type(value)
-    if kind is not FunctionType and kind is not MethodType and kind is not _ARRAY_FUNCTION_TYPE and kind is not type:
+    if (kind is not FunctionType and kind is not MethodType and kind is not _ARRAY_FUNCTION_TYPE
+            and kind is not _CYTHON_FUNCTION_TYPE and kind is not type):
         return False
     home = _home_of(value)
     return home is not None and _in_supplied_package(home)
