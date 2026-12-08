@@ -591,12 +591,13 @@ attribute, as in ``helpers.Pair(x, y)``. It also leaves out data without a finge
 module attribute, such as a tuple of numba types read as ``helpers.TYPES``. A change to such a class or to such data
 does not change the fingerprint. Delete the cache files of the code that depends on it after it changes. An enum class
 is the exception: the fingerprint holds the names and the values of its members, because numba compiles the value of a
-member into the code. It does not identify the class, so two enum classes with the same name and the same members
-have one fingerprint. A struct method, a formula or a derive that reads an ``@intrinsic`` of your own that way has no
-fingerprint, as the next section explains. A fingerprint never holds the implementation of an ``@overload``. It holds
-none of the options of a ``@register_jitable`` function if one of them has no fingerprint, such as a function passed as
-``inline``. It holds the name of a pipeline class and none of its code, so an edit to the class does not change the
-fingerprint.
+member into the code. It does not identify the class, so two enum classes with the same name and the same members have
+one fingerprint. A tuple or an enum that holds a function is not left out either, such as a tuple of jitted functions
+read as ``helpers.OPS``. A struct method, a formula or a derive that reads such a tuple or enum without a fingerprint as
+a module attribute has no fingerprint. Neither does one that reads an ``@intrinsic`` of your own that way. The next
+section explains both cases. A fingerprint never holds the implementation of an ``@overload``. It holds none of the
+options of a ``@register_jitable`` function if one of them has no fingerprint, such as a function passed as ``inline``.
+It holds the name of a pipeline class and none of its code, so an edit to the class does not change the fingerprint.
 
 The fingerprint finds a module attribute by its name in the code of the function that reads the module. It therefore
 leaves out an attribute in two cases. In the first, the function reads the attribute only with ``getattr`` or
@@ -663,18 +664,19 @@ an ``@intrinsic``, a ``@guvectorize`` function or a ``@stencil`` function. No ji
 ``numbox.utils.lowlevel``, such as ``array_data_p``, ``load_at``, ``store_at`` or ``get_str_from_p_as_int``, has a
 fingerprint. numbox's bindings, such as ``strlen``, do, so a function that calls a binding keeps its fingerprint. A
 jitted function that reads a value without a fingerprint has none itself. A struct method, a formula or a derive that
-calls a jitted function without a fingerprint has none either, whether it imports the function by name or calls it
-through a module, as in ``helpers.step(x)``. The jitted helpers of numbox and the intrinsics of numba and numbox are the
-exception, if their module holds them under their own name: when they are called through their module, as in
-``lowlevel.array_data_p(a)`` or ``clock.monotonic_ns()``, the caller keeps its fingerprint. A struct method, a formula
-or a derive also has no fingerprint if it reads, through a module attribute, a numba type that names an object of the
-process by its address, such as the type of a jitclass instance. The same holds if it calls a dispatcher that was
-declared with such a type. A builtin function, a NumPy ufunc, and a function or a class of NumPy, numba, numbox or the
-standard library has no fingerprint while its own module does not hold it under its own name. This is the case after a
-program has exchanged two names, as in ``math.sin, math.cos = math.cos, math.sin``. A struct method, a formula or a
-derive that reads such a value directly on a module, as in ``math.sin(x)``, then has none either. ``digest`` computes
-the weaker fingerprint for a callback of that shape, which holds the name of the value's type in place of the value. The
-digest therefore changes with the exchange.
+calls a jitted function without a fingerprint has none either. It can import the function by name, call it through a
+module, as in ``helpers.step(x)``, or take it from a tuple or an enum member that a module holds, as in
+``helpers.OPS[0](x)``. The jitted helpers of numbox and the intrinsics of numba and numbox are the exception, if their
+module holds them under their own name: when they are called through their module, as in ``lowlevel.array_data_p(a)`` or
+``clock.monotonic_ns()``, the caller keeps its fingerprint. A struct method, a formula or a derive also has no
+fingerprint if it reads, through a module attribute, a numba type that names an object of the process by its address,
+such as the type of a jitclass instance. The same holds if it calls a dispatcher that was declared with such a type. A
+builtin function, a NumPy ufunc, and a function or a class of NumPy, numba, numbox or the standard library has no
+fingerprint while its own module does not hold it under its own name. This is the case after a program has exchanged two
+names, as in ``math.sin, math.cos = math.cos, math.sin``. A struct method, a formula or a derive that reads such a value
+directly on a module, as in ``math.sin(x)``, then has none either. ``digest`` computes the weaker fingerprint for a
+callback of that shape, which holds the name of the value's type in place of the value. The digest therefore changes
+with the exchange.
 
 When a struct method, a ``compile_kernel`` formula or a derive reads such a value, numbox cannot distinguish one version
 of the function from another. The code that depends on the function then compiles without an on-disk cache: it compiles

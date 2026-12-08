@@ -631,9 +631,9 @@ def test_digest_of_a_function_that_reads_a_deeply_nested_tuple_does_not_raise():
 def test_digest_changes_with_a_jitted_function_in_a_tuple_that_calls_a_helper_without_a_fingerprint():
     """The digest of a callback that calls ``helpers.OPS[0]`` changes with the body of the function in the tuple.
 
-    The function in the tuple calls ``low.raw``, which has no fingerprint, through a module. The callback then has no
-    full fingerprint. The weaker fingerprint enters the tuple and walks the function in it as it walks the callback. The
-    text holds the body of that function and the body of ``low.raw``.
+    The function in the tuple has no fingerprint for one of two reasons. It calls ``low.raw``, which has none, through a
+    module, or it reads a numba type by a bare name. The tuple then has no fingerprint, and neither does the callback.
+    The weaker fingerprint enters the tuple and walks the function in it as it walks the callback.
     """
     import types
 
@@ -651,20 +651,28 @@ def test_digest_changes_with_a_jitted_function_in_a_tuple_that_calls_a_helper_wi
     def callback(x):
         return helpers.OPS[0](x)
 
-    digests = []
-    for factor in (2.0, 3.0):
-        helpers.OPS = (njit(lambda x, factor=factor: factor * low.raw(x)),)
-        digests.append(digest("subject", [callback]))
-    assert digests[0] != digests[1]
+    def calls_raw(factor):
+        return njit(lambda x: factor * low.raw(x))
+
+    def reads_a_type(factor):
+        return njit(lambda x: factor * float64(x))
+
+    for make in (calls_raw, reads_a_type):
+        digests = []
+        for factor in (2.0, 3.0):
+            helpers.OPS = (make(factor),)
+            digests.append(digest("subject", [callback]))
+        assert digests[0] != digests[1], make.__name__
 
 
 def test_digest_changes_with_a_jitted_function_that_an_enum_member_holds():
     """The digest of a callback that calls ``Op.ADD.value[0]`` changes with the body of the function in the member.
 
     numba compiles that call to a call of the function, so the code of the callback depends on the function's body. The
-    function calls ``low.raw``, which has no fingerprint, through a module. The enum class and the callback then have
-    no full fingerprint. The weaker fingerprint enters the class and the member and walks the function. The callback
-    reads the class by a bare name, the member by a bare name, or the class as a module attribute.
+    function has no fingerprint for one of two reasons. It calls ``low.raw``, which has none, through a module, or it
+    reads a numba type by a bare name. The enum class and the callback then have no full fingerprint. The weaker
+    fingerprint enters the class and the member and walks the function. The callback reads the class by a bare name, the
+    member by a bare name, or the class as a module attribute.
     """
     import enum
     import types
@@ -688,13 +696,20 @@ def test_digest_changes_with_a_jitted_function_that_an_enum_member_holds():
     def on_a_module(x):
         return helpers.Op.ADD.value[0](x)
 
-    digests = []
-    for factor in (2.0, 3.0, 2.0):
-        ops = helpers.Op = enum.Enum("Op", {"ADD": (njit(lambda x, factor=factor: factor * low.raw(x)), 1.0)})
-        add = ops.ADD
-        digests.append([digest("subject", [callback]) for callback in (by_class, by_member, on_a_module)])
-    for first, edited, again in zip(*digests):
-        assert first != edited and first == again
+    def calls_raw(factor):
+        return njit(lambda x: factor * low.raw(x))
+
+    def reads_a_type(factor):
+        return njit(lambda x: factor * float64(x))
+
+    for make in (calls_raw, reads_a_type):
+        digests = []
+        for factor in (2.0, 3.0, 2.0):
+            ops = helpers.Op = enum.Enum("Op", {"ADD": (make(factor), 1.0)})
+            add = ops.ADD
+            digests.append([digest("subject", [callback]) for callback in (by_class, by_member, on_a_module)])
+        for first, edited, again in zip(*digests):
+            assert first != edited and first == again, make.__name__
 
 
 def test_digest_changes_with_an_implementation_that_the_definition_of_an_intrinsic_takes_from_a_list_or_a_dict():

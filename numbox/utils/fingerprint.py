@@ -943,6 +943,10 @@ def _read_attributes(module: ModuleType, referenced: set[str], reads: dict[int, 
 # function and, with fold_named, the functions and classes that a module attribute holds.
 _FROZEN_DATA_TYPES = (bool, int, float, complex, str, bytes,
                       np.generic, np.ndarray, tuple, list, set, frozenset, dict)
+# numba compiles a call of a value of one of these types from the value's own content. A Python function is such a value
+# too.
+_FUNCTION_TYPES = (Dispatcher, _Intrinsic, DUFunc, GUFunc, StencilFunc, CompileResultWAP, ExternalFunction,
+                   ctypes._CFuncPtr)
 
 
 def _has_fingerprint(value: Any, seen: set[int]) -> bool:
@@ -952,6 +956,33 @@ def _has_fingerprint(value: Any, seen: set[int]) -> bool:
     except (_Unfingerprintable, RecursionError):
         return False
     return True
+
+
+def _holds_a_function(value: Any) -> bool:
+    """Return True if ``value`` is a function, or a tuple or an enum that holds a function at any depth.
+
+    numba compiles a call of a function that code takes from a tuple, an enum class or an enum member, so the search
+    enters those three. It does not enter a list, a set or a dict, because numba compiles no read of one of them. The
+    definition of an ``@intrinsic`` can read such a container while numba compiles. A function that calls an
+    ``@intrinsic`` of the user's has no fingerprint, so the search does not need to enter the container for that read. A
+    function is a Python function or a value of one of ``_FUNCTION_TYPES``. The search enters each value once. A tuple
+    that other tuples share is therefore walked once.
+    """
+    pending, entered = [value], set()
+    while pending:
+        item = pending.pop()
+        if type(item) is FunctionType or isinstance(item, _FUNCTION_TYPES):
+            return True
+        if id(item) in entered:
+            continue
+        entered.add(id(item))
+        if isinstance(item, tuple):
+            pending.extend(item)
+        elif isinstance(item, enum.EnumMeta):
+            pending.extend(member.value for member in item.__members__.values())
+        elif isinstance(item, enum.Enum):
+            pending.append(item.value)
+    return False
 
 
 def _fingerprint_module_attrs(referenced: set[str], namespace: dict, seen: set[int],
@@ -1104,9 +1135,15 @@ def _fingerprint_module_attrs(referenced: set[str], namespace: dict, seen: set[i
     the code of each method. A body that reads the class on a module in a local variable or in a default argument
     therefore gets another alias after an edit to a method. The function leaves a jitclass out in every other mode.
 
-    Data can hold a function, as a tuple of dispatchers does. Such data can have a text without ``fold_named`` and
-    none with it, because one of its functions calls a helper without a fingerprint through a module. The function
-    raises ``_Unfingerprintable`` for such data, as it does for an attribute that holds that function itself.
+    Data can hold a function, as a tuple of dispatchers or an enum member does. numba compiles a call of a function that
+    the code takes from a tuple or an enum, as in ``helpers.OPS[0](x)``. The function raises ``_Unfingerprintable`` for
+    a tuple or an enum without a text that holds a function, as it does for an attribute that holds a function without a
+    text itself. :func:`_holds_a_function` finds the function. The function also raises for any data that has a text
+    without ``fold_named`` and none with it. Such data holds a function that has a text only without ``fold_named``. One
+    example is a function that calls a helper without a fingerprint through a module. Another is a jitted function that
+    was declared with a pipeline or with ``locals`` that have no text. Other data without a text is treated as any other
+    value without a text. A tuple of numba types is such data. A list, a set or a dict of functions that read a numba
+    type by a bare name is such data too. :func:`_holds_a_function` gives the reason.
 
     ``compile_kernel``, ``make_structref``, the work builder and ``digest`` pass ``fold_named`` and hash the text into
     the name of cached code. The work builder also names the wrapper that it generates for a derive after that text,
@@ -1193,9 +1230,8 @@ def _fingerprint_module_attrs(referenced: set[str], namespace: dict, seen: set[i
                 elif not _adds_nothing(attr, value, named):
                     attrs.append(f"{prefix}.{attr}={named}")
                 continue
-            if fold_named and (type(value) is FunctionType or isinstance(value, (
-                    Dispatcher, _Intrinsic, DUFunc, GUFunc, StencilFunc, CompileResultWAP, ExternalFunction,
-                    ctypes._CFuncPtr)) or (fold_named == _FOLD_NAMED_FOR_ALIAS and isinstance(value, JitClassType))):
+            if fold_named and (type(value) is FunctionType or isinstance(value, _FUNCTION_TYPES) or (
+                    fold_named == _FOLD_NAMED_FOR_ALIAS and isinstance(value, JitClassType))):
                 # numba compiles a call of such a value from the value's own content, so the walk folds the value as
                 # a global read does. The walk raises for a value without a fingerprint. A jitted function or an
                 # @intrinsic that numbox or numba supplies is the exception: it has a name. For an alias, a jitclass
@@ -1234,15 +1270,17 @@ def _fingerprint_module_attrs(referenced: set[str], namespace: dict, seen: set[i
             try:
                 canon = _canon_value(value, seen, fold_named)
             except (_Unfingerprintable, RecursionError):
-                # Data that has a fingerprint without fold_named holds a function that only fold_named leaves without
-                # one, such as a dispatcher that calls a helper without one through a module. The walk raises for such
-                # data, as it does for an attribute that holds that function itself. Data without a fingerprint in
-                # either case, such as a tuple that holds a numba type, is treated as any other value without a text.
-                # With opaque_text, the walk folds the text that opaque_text gives either kind of data.
+                # Data without a text can hold a function. numba compiles a call of a function that the code takes from
+                # a tuple or an enum, as in helpers.OPS[0](x). The walk therefore raises for a tuple or an enum that
+                # holds a function, as it does for an attribute that holds a function without a text itself. It also
+                # raises for any data that has a text without fold_named. Such data holds a function that only
+                # fold_named leaves without a text. Other data without a text is treated as any other value without a
+                # text. A tuple of numba types is such data, and so is a list of functions that read a numba type by a
+                # bare name. With opaque_text, the walk folds the text that opaque_text gives each kind of data.
                 if opaque_text is not None:
                     attrs.append(f"{prefix}.{attr}={opaque_text(value)}")
                     continue
-                if fold_named and _has_fingerprint(value, seen):
+                if fold_named and (_has_fingerprint(value, seen) or _holds_a_function(value)):
                     raise
                 _without_text(attr, value)
                 continue

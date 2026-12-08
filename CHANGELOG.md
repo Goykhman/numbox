@@ -176,6 +176,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   helper reads. Such a registration gets a new anchor with this release and compiles once more. A value without a
   fingerprint that is not a function, such as a numba type that a callback reads by a bare name, still gets only the
   name of its type, and a change of such a value leaves the anchor's name unchanged.
+- A struct method, a `compile_kernel` formula, a derive or a `digest` callback kept its cached code after an edit to a
+  function that it takes from a tuple or an enum member that a module attribute holds, as in `helpers.OPS[0](x)`. This
+  happened if the tuple or the enum had no fingerprint in any form, for example because one of its functions reads a
+  numba type by a bare name. The fingerprint left such data out. It no longer leaves out a tuple or an enum that holds a
+  function. A function that reads such a tuple or enum without a fingerprint has no fingerprint itself. A struct method,
+  a formula or a derive of that shape compiles without a cache, even if it calls the function only inside a
+  `numba.objmode` block. `digest` computes the weaker fingerprint for such a callback, which holds the code of each
+  function in the tuple or the enum member.
 - The fingerprint of a function could depend on which submodules of numba the process had loaded. numba loads
   `numba.np.linalg` when it first compiles a function, and that module holds NumPy as `np`. numbox looked up every
   attribute name in a function's code in each module that the function uses, and followed the names `np` and `linalg`

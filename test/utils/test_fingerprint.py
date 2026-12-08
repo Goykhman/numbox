@@ -1161,9 +1161,10 @@ def test_a_helper_without_a_fingerprint_behind_a_module_attribute_leaves_its_cal
 
 def test_data_that_holds_a_caller_of_a_helper_without_a_fingerprint_leaves_its_reader_without_one():
     # helpers.OPS is a tuple that holds a dispatcher, and the dispatcher calls low.raw, which has no fingerprint,
-    # through a module. The dispatcher has a text without fold_named and none with it, and so has the tuple. A reader
+    # through a module. The dispatcher has a text without fold_named and none with it, and so does the tuple. A reader
     # of helpers.OPS then has no fingerprint, as a reader of an attribute that holds the dispatcher itself has none.
-    # If the walk left the tuple out, an edit to the dispatcher would not change the reader's fingerprint.
+    # If the walk left the tuple out, an edit to the dispatcher would not change the reader's fingerprint. The same
+    # holds for a list and a dict.
     low = types.ModuleType("low")
     low.raw = njit(_make("def f(x):\n    return sqrt(x)\n", sqrt=math.sqrt))
     op = njit(_make("def f(x):\n    return 2.0 * low.raw(x)\n", low=low))
@@ -1178,11 +1179,55 @@ def test_data_that_holds_a_caller_of_a_helper_without_a_fingerprint_leaves_its_r
             _fingerprint_function(f, set(), fold_named=True)
         assert "helpers.OPS=" in _fingerprint_function(f, set())
 
-    # Data that has no text without fold_named either, such as a tuple that holds a numba type, is left out, and its
-    # reader keeps its fingerprint.
-    helpers.OPS = (float64, op)
-    assert "module_attrs" not in _fingerprint_function(f, set(), fold_named=True)
-    assert "module_attrs" not in _fingerprint_function(f, set())
+    # A tuple or an enum without a text in either mode leaves its reader without a fingerprint as well, if it holds a
+    # function. numba compiles a call of a function that the code takes from a tuple or an enum. Here the function reads
+    # a numba type by a bare name, or the tuple holds a numba type beside the function. If the walk left such data out,
+    # an edit to the function would not change the reader's fingerprint. The function can be a plain function, and the
+    # data can be a named tuple, an enum class, an enum member or a tuple in a tuple.
+    typed_py = _make("def f(x):\n    return float64(x)\n", float64=float64)
+    typed = njit(typed_py)
+    ops_class = enum.Enum("Ops", {"FIRST": (typed, 1.0)})
+    pair = collections.namedtuple("Pair", "a b")
+    for ops in ((float64, op), (typed,), (typed_py,), pair(typed, 1.0), ops_class, ops_class.FIRST, (1.0, ((typed,),))):
+        helpers.OPS = ops
+        with pytest.raises(_Unfingerprintable):
+            _fingerprint_function(f, set(), fold_named=True)
+        assert "module_attrs" not in _fingerprint_function(f, set())
+
+    # The search finds every kind of function that numba compiles a call of. Each tuple here holds a numba type and one
+    # function of one kind. The numba type leaves the tuple without a text in either mode.
+    from numbox.utils.highlevel import cres
+
+    kinds = {
+        "a plain function": typed_py,
+        "a jitted function": typed,
+        "an @intrinsic": intrinsic(_make("def f(typingctx, x):\n    return None\n")),
+        "a @vectorize function": vectorize(typed_py),
+        "a @guvectorize function": guvectorize("(n)->(n)")(_make("def f(a, out):\n    out[:] = 2.0 * a\n")),
+        "a @stencil function": stencil(_make("def f(a):\n    return 2.0 * a[0]\n")),
+        "a cres function": cres(float64(float64))(_make("def f(x):\n    return 2.0 * x\n")),
+        "an ExternalFunction": ExternalFunction("sin", float64(float64)),
+        "a C function": open_libm().sin,
+    }
+    for kind, function in kinds.items():
+        helpers.OPS = (float64, function)
+        with pytest.raises(_Unfingerprintable):
+            _fingerprint_function(f, set(), fold_named=True)
+        assert "module_attrs" not in _fingerprint_function(f, set()), kind
+
+    # A list, a set or a dict without a text in either mode is left out, even if it holds a function, and its reader
+    # keeps its fingerprint. numba compiles no read of one of them. The definition of an @intrinsic of the user's can
+    # read such a container, but a function that calls the intrinsic has no fingerprint. Data without a text that holds
+    # no function, such as a tuple of numba types, is left out too. The last value is a tuple of numba types that many
+    # tuples share. The search for a function walks each of them once, so it ends.
+    shared = (float64,)
+    for _ in range(60):
+        shared = (shared, shared)
+    for ops in ([typed], {typed}, frozenset([typed]), {"first": typed}, {typed: "first"}, (1.0, [(typed,)]),
+                (float64, 1.0), enum.Enum("Kinds", {"FIRST": (float64, 1.0)}), shared):
+        helpers.OPS = ops
+        assert "module_attrs" not in _fingerprint_function(f, set(), fold_named=True)
+        assert "module_attrs" not in _fingerprint_function(f, set())
 
 
 def test_a_jitted_function_of_numbox_without_a_fingerprint_keeps_its_caller_cacheable():
