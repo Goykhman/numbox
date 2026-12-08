@@ -1612,6 +1612,54 @@ def test_bodies_that_differ_in_an_enum_class_with_the_text_of_another_are_detect
     assert (first(1.0), second(1.0)) == (2.0, 3.0)
 
 
+def test_bodies_that_differ_in_the_enum_class_of_a_tuple_that_they_read_twice_are_detected():
+    """Two bodies each run their own code if they differ only in which of two equal tuples a third name holds.
+
+    ``helpers.P`` holds one enum class and ``helpers.Q`` holds another with the same name and members, so the two
+    tuples have one text. ``helpers.R`` is the tuple of ``P`` in the first body and the tuple of ``Q`` in the second,
+    and both bodies compute one alias. numba compiles ``R[0].A is P[0].A`` to ``True`` in the first body and to
+    ``False`` in the second. The walk for the alias meets the tuple of ``R`` a second time, and it records the class
+    of that place too. numbox therefore finds two bodies, publishes the second under a name of its own and warns with
+    ``AliasCollisionWarning``. The callers are compiled after both bodies exist. If numbox treated the two bodies as
+    one, the caller of the first would run the second.
+    """
+    import types
+
+    from numbox.core.proxy.proxy import AliasCollisionWarning
+
+    fixed, other = enum.Enum("Scale", {"A": 1}), enum.Enum("Scale", {"A": 1})
+    helpers = types.ModuleType("helpers")
+
+    def make(third_is_first):
+        helpers.P, helpers.Q = (fixed, 0.0), (other, 0.0)
+        helpers.R = helpers.P if third_is_first else helpers.Q
+
+        @proxy(float64(float64))
+        def body(x):
+            return x + len(helpers.Q) + (1.0 if helpers.R[0].A is helpers.P[0].A else 2.0)
+        return body
+
+    first = make(True)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", AliasCollisionWarning)
+        again = make(True)
+    assert again._numbox_proxy_alias == first._numbox_proxy_alias, "one body registered twice was taken for two bodies"
+    with pytest.warns(AliasCollisionWarning):
+        second = make(False)
+    assert first._numbox_proxy_alias != second._numbox_proxy_alias
+
+    @njit(float64(float64))
+    def call_first(x):
+        return first(x)
+
+    @njit(float64(float64))
+    def call_second(x):
+        return second(x)
+
+    assert (call_first(1.0), call_second(1.0)) == (4.0, 5.0), "a jitted caller ran the body of the other function"
+    assert (first(1.0), second(1.0)) == (4.0, 5.0)
+
+
 def test_a_body_registered_twice_keeps_its_alias_when_another_walk_runs_inside_its_first_walk():
     """One body registered twice keeps its alias if a walk of another kind runs inside the walk of its first registration.
 

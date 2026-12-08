@@ -202,6 +202,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   name of the function, as it does for the other functions of NumPy. The alias of a `@proxy` function or of a `cres`
   function whose body reads such a function, as in `np.random.seed(n)`, changes with this release, and numbox repairs
   its cached callers as the first entry under Changed describes.
+- The time and the memory that numbox needed for the fingerprint of a function doubled with each level of containers
+  that share a container. The fingerprint held the content of a tuple, a list, a set or a dict once for each path to it.
+  Forty tuples, each of which holds the one before it twice, have 2**40 paths to the first, and numbox did not finish
+  the fingerprint of a function that reads the last of them. A struct method, a `compile_kernel` formula, a derive, a
+  `digest` callback, a `@proxy` function and a `cres` function all had the defect. The fingerprint now holds the SHA-256
+  of the content of a container if the content is longer than 72 characters. numbox also no longer computes the content
+  of a container once for each path that leads to it through other containers. numbox still describes a function, an
+  enum class and an enum member again each time that it meets one: a function together with the containers that it
+  reads, and an enum class together with the values of its members. A tuple that holds one function twice, where that
+  function reads the next such tuple, therefore still doubles the time with each level. numbox also still computes the
+  content of some containers once for each path to them when it computes the alias of a `@proxy` function or of a `cres`
+  function. These are the containers from which it reaches an enum class or an enum member, directly or through a
+  function in the container. A fingerprint changes with this release if it holds a tuple, a list, a set or a dict whose
+  content is longer than 72 characters. Such a container can be a tuple of constants in the code of the function, the
+  tuple of its default values or a value that it reads by name. The alias of a `@proxy` function or of a `cres` function
+  with such a fingerprint changes, and numbox repairs its cached callers as the first entry under Changed describes. A
+  struct method, a `compile_kernel` formula or a derive with such a fingerprint is compiled once more, and a SQLite
+  aggregate, window or table-valued function whose callback has such a fingerprint gets a new anchor.
 - A cached `@proxy` function or `cres` function kept its alias and its cache entry after a change to a `@guvectorize`
   function, a `@stencil` function or a method of a jitclass that it calls. Such a change is an edit to the code of that
   function in another file, or a new value of a global that it reads, as in `K = math.cos` after `K = math.sin`. A later

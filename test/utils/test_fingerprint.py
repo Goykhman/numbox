@@ -27,6 +27,7 @@ import collections
 import ctypes
 import enum
 import functools
+import hashlib
 import heapq
 import importlib.util
 import math
@@ -46,7 +47,7 @@ from numba.extending import intrinsic
 
 from numbox.utils import clock, fingerprint, lowlevel
 from numbox.utils.fingerprint import (
-    _ABSENT_ALIASES, _FOLD_NAMED_FOR_ALIAS, _MAX_REPR_INT_BITS, _Unfingerprintable, _canon_value,
+    _ABSENT_ALIASES, _FOLD_NAMED_FOR_ALIAS, _MAX_REPR_INT_BITS, _Path, _Unfingerprintable, _canon_value,
     _fingerprint_function, _fingerprint_function_best_effort, _fingerprint_module_attrs, _identity_text,
     _loaded_global_names, _named_value_text, _opaque_values_match, _read_through_builtins, _referenced_global_names,
 )
@@ -96,7 +97,7 @@ def test_canon_value_writes_an_int_the_same_way_under_every_digit_limit():
 
     assert _canon_value(huge, set()) == hex(huge)
     assert len({_canon_value(value, set()) for value in (huge, huge + 1, -huge)}) == 3
-    assert _canon_value([huge], set()) == f"list[{hex(huge)}]"
+    assert _canon_value([huge], set()) == _hashed(f"list[{hex(huge)}]")
 
     bound = 2 ** _MAX_REPR_INT_BITS - 1
     assert _canon_value(bound, set()) == repr(bound)
@@ -1950,7 +1951,9 @@ def test_for_an_alias_a_function_that_reads_a_value_without_a_text_directly_on_a
 
     helpers.op = (float64, 1)
     assert "module_attrs" not in _fingerprint_function(direct, set(), True)
-    assert ";module_attrs=[helpers.op=tuple[numbatype(" in _fingerprint_function(direct, set(), _FOLD_NAMED_FOR_ALIAS)
+    held = _hashed(f"tuple[{_canon_value(float64, set(), _FOLD_NAMED_FOR_ALIAS)},1]")
+    assert held.startswith("sha256(")
+    assert f";module_attrs=[helpers.op={held}]" in _fingerprint_function(direct, set(), _FOLD_NAMED_FOR_ALIAS)
 
     supplied = _make("def f(x):\n    return ctypes.c_double\n", ctypes=ctypes)
     supplied_by_name_only = _make("def f(x, other):\n    return ctypes.pythonapi, other.c_double\n", ctypes=ctypes)
@@ -3180,11 +3183,13 @@ def test_for_an_alias_a_value_that_numba_compiles_by_its_identity_has_a_text_whe
             _make("def f(x):\n    return helper(x)\n", helper=njit(helper)),
         ]
 
+    # A tuple that holds the value can have a text of more than 72 characters, which the fingerprint holds as a hash.
+    assert _canon_value(first, set(), _FOLD_NAMED_FOR_ALIAS).startswith(text)
     for one, other in zip(readers(first), readers(second)):
         with pytest.raises(_Unfingerprintable):
             _fingerprint_function(one, set(), True)
         texts = [_fingerprint_function(f, set(), _FOLD_NAMED_FOR_ALIAS) for f in (one, other)]
-        assert text in texts[0] and texts[0] != texts[1]
+        assert texts[0] != texts[1]
 
 
 def test_for_an_alias_a_value_without_a_name_or_a_type_of_every_process_still_has_no_fingerprint(monkeypatch):
@@ -3390,7 +3395,7 @@ def test_the_text_of_a_dispatcher_holds_its_locals_and_its_declared_signatures()
     assert texts[0].endswith(";loops=[d->f])") and texts[1].endswith(";loops=[d->d])")
 
     # A tuple of dispatchers that a module attribute holds is data, and the text of each dispatcher in it holds the
-    # declared types as well.
+    # declared types as well. The fingerprint holds the tuple as the hash of that text.
     helpers = types.ModuleType("helpers")
     f = _make("""
         def f(x):
@@ -3400,7 +3405,7 @@ def test_the_text_of_a_dispatcher_holds_its_locals_and_its_declared_signatures()
     for disp in with_locals:
         helpers.steps = (disp,)
         texts.append(_fingerprint_function(f, set(), fold_named=True))
-    assert texts[0] != texts[1] and ";locals=[t:" in texts[0]
+    assert texts[0] != texts[1] and "helpers.steps=sha256(" in texts[0]
 
     # The text that @proxy and cres hash into the alias of a body with a full fingerprint holds none of them, so no
     # such alias changes.
@@ -3928,3 +3933,337 @@ def test_the_module_attribute_walk_asks_opaque_text_for_a_value_that_it_would_le
     assert _fingerprint_module_attrs({"T"}, namespace, set(), True) == ""
     with pytest.raises(_Unfingerprintable):
         _fingerprint_module_attrs({"g"}, namespace, set(), True)
+
+
+def _hashed(text):
+    """Return what the fingerprint writes for a container with that text: the SHA-256 of a text over 72 characters."""
+    if len(text) <= 72:
+        return text
+    return f"sha256({hashlib.sha256(text.encode('utf-8')).hexdigest()})"
+
+
+def test_the_fingerprint_writes_a_long_container_as_the_hash_of_its_text():
+    """The fingerprint writes a tuple, a list, a set or a dict whose text has over 72 characters as a SHA-256.
+
+    The rule applies at every place that holds the container. The text therefore does not depend on whether two
+    places hold one object or two equal objects. A text of at most 72 characters is written unchanged, and a value that
+    holds no long container has the text that it had without the rule.
+    """
+    numbers = tuple(float(number) for number in range(20))
+    in_order = ",".join(repr(number) for number in numbers)
+    sorted_texts = sorted(repr(number) for number in numbers)
+    cases = [
+        (numbers, f"tuple[{in_order}]"),
+        (list(numbers), f"list[{in_order}]"),
+        (set(numbers), f"set[{','.join(sorted_texts)}]"),
+        (frozenset(numbers), f"frozenset[{','.join(sorted_texts)}]"),
+        (dict.fromkeys(numbers, 1.0), "dict[" + ",".join(f"{key}:1.0" for key in sorted_texts) + "]"),
+    ]
+    for held, content in cases:
+        hashed = _hashed(content)
+        assert len(content) > 72 and hashed != content and _canon_value(held, set()) == hashed
+        assert _canon_value((held, held), set()) == _hashed(f"tuple[{hashed},{hashed}]")
+        in_a_list = _hashed(f"list[{hashed}]")
+        assert _canon_value({"a": held, "b": [held]}, set()) == _hashed(f"dict['a':{hashed},'b':{in_a_list}]")
+    equal = tuple(list(numbers))
+    assert equal == numbers and equal is not numbers
+    assert _canon_value((numbers, equal), set()) == _canon_value((numbers, numbers), set())
+
+    # The text of a tuple that holds one string has nine characters besides the string. A text of 72 characters is as
+    # long as the hash, and it is written unchanged.
+    at_the_limit, over_the_limit = f"tuple['{'x' * 63}']", f"tuple['{'x' * 64}']"
+    assert len(at_the_limit) == 72 and _canon_value(("x" * 63,), set()) == at_the_limit
+    assert _canon_value(("x" * 64,), set()) == _hashed(over_the_limit) != over_the_limit
+    # The rule counts characters, not bytes. This text has 49 characters and 89 bytes in UTF-8.
+    outside_ascii = f"tuple['{chr(233) * 40}']"
+    assert len(outside_ascii) == 49 and len(outside_ascii.encode("utf-8")) == 89
+    assert _canon_value((chr(233) * 40,), set()) == outside_ascii
+    assert _canon_value((1.0, [2.0, {3.0}], {"a": (4.0,)}), set()) == "tuple[1.0,list[2.0,set[3.0]],dict['a':tuple[4.0]]]"
+
+
+def test_the_walk_of_one_function_computes_the_text_of_a_container_once(monkeypatch):
+    """The walk of one function computes the text of a container that many containers share once.
+
+    Forty containers, each of which holds the one before it twice, have 2**40 paths to the first, and the walk computes
+    forty texts. The walk keeps the record of the texts for the functions that it is inside, and it starts a new
+    record each time that it enters a function. A caller and a helper that each read one tuple under two names
+    therefore compute the text of the tuple once each.
+
+    The last part nests thirty functions. Each of them holds the one before it in a tuple, as a default and in a list
+    on a module. The list also holds a value without a text, so the walk leaves the list out. The walk still computes
+    the text of each tuple once in each function and mode, because the record keeps a text that the walk computed for
+    data that it left out.
+    """
+    calls = []
+    real = fingerprint._canon_value
+
+    def counted(value, seen, fold_named=False):
+        calls.append(value)
+        assert len(calls) < 100_000, "the walk computes the text of a shared container again"
+        return real(value, seen, fold_named)
+
+    monkeypatch.setattr(fingerprint, "_canon_value", counted)
+    numbers = tuple(float(number) for number in range(20))
+    first = _canon_value(numbers, set())
+    wraps = [
+        (lambda held: (held, held), lambda text: f"tuple[{text},{text}]"),
+        (lambda held: [held, held], lambda text: f"list[{text},{text}]"),
+        (lambda held: {"a": held, "b": held}, lambda text: f"dict['a':{text},'b':{text}]"),
+        (lambda held: frozenset([(held, 1.0), (held, 2.0)]),
+         lambda text: "frozenset[" + ",".join(sorted(_hashed(f"tuple[{text},{n}]") for n in (1.0, 2.0))) + "]"),
+    ]
+    for wrap, content in wraps:
+        nested, text = numbers, first
+        for _ in range(40):
+            nested, text = wrap(nested), _hashed(content(text))
+        assert _canon_value(nested, set()) == text
+        body = _make("def f(x):\n    return len(NESTED) + x\n", NESTED=nested)
+        for mode in (False, True, _FOLD_NAMED_FOR_ALIAS):
+            calls.clear()
+            assert f"NESTED={_canon_value(nested, set(), mode)}" in _fingerprint_function(body, set(), mode), mode
+
+    # Only the tuple holds this string, so the walk calls _canon_value for the string once for each time that it
+    # computes the text of the tuple.
+    only_here = "a string that one tuple holds"
+    marked = (only_here, *numbers)
+    helper = _make("def f(x):\n    return len(A) + len(B) + x\n", A=marked, B=marked)
+    caller = _make("def f(x):\n    return len(A) + len(B) + helper(x)\n", A=marked, B=marked, helper=helper)
+    for mode in (False, True, _FOLD_NAMED_FOR_ALIAS):
+        calls.clear()
+        _fingerprint_function(caller, set(), mode)
+        assert sum(value is only_here for value in calls) == 2, mode
+
+    held = numbers
+    for level in range(30):
+        helpers = types.ModuleType("helpers")
+        helpers.K, helpers.D = float(level), [held, object()]
+        f = _make("def f(x, cfg, t=T):\n    return x * helpers.K + cfg.D + len(t)\n", helpers=helpers, T=held)
+        held = (f, float(level))
+    for mode in (False, True, _FOLD_NAMED_FOR_ALIAS):
+        calls.clear()
+        assert "helpers.D" not in _fingerprint_function(f, set(), mode), mode
+
+
+def test_the_fingerprint_of_a_set_or_a_dict_does_not_depend_on_its_order():
+    """Two equal sets, or two equal dicts, that iterate in different orders have the same text.
+
+    The walk sorts the texts of the elements of a set, and it sorts the pairs of the texts of the keys and the values
+    of a dict. The elements and the values here hold one long tuple. Two keys of the last dict have the same text.
+    """
+    numbers = tuple(float(number) for number in range(20))
+    one_text, two_text = (_canon_value((numbers, number), set()) for number in (1.0, 2.0))
+    low, high = sorted([one_text, two_text])
+    assert low.startswith("sha256(") and low != high
+
+    class Either(frozenset):
+        backwards = False
+
+        def __iter__(self):
+            elements = sorted(frozenset.__iter__(self), key=lambda element: element[1])
+            return iter(elements[::-1] if self.backwards else elements)
+
+    one, other = Either([(numbers, 1.0), (numbers, 2.0)]), Either([(numbers, 1.0), (numbers, 2.0)])
+    other.backwards = True
+    assert list(one) == list(other)[::-1]
+    assert _canon_value(one, set()) == _hashed(f"Either[{low},{high}]") == _canon_value(other, set())
+
+    first, second = {"a": (numbers, 1.0), "b": (numbers, 2.0)}, {"b": (numbers, 2.0), "a": (numbers, 1.0)}
+    assert list(first) == list(second)[::-1]
+    assert _canon_value(first, set()) == _hashed(f"dict['a':{one_text},'b':{two_text}]") == _canon_value(second, set())
+
+    # The two keys are two functions with the same code, so they have the same text.
+    twins = [_make("def f(x):\n    return x\n") for _ in range(2)]
+    key = _canon_value(twins[0], set())
+    assert key == _canon_value(twins[1], set())
+    first = {twins[0]: (numbers, 1.0), twins[1]: (numbers, 2.0)}
+    second = {twins[1]: (numbers, 2.0), twins[0]: (numbers, 1.0)}
+    assert _canon_value(first, set()) == _hashed(f"dict[{key}:{low},{key}:{high}]") == _canon_value(second, set())
+
+
+def test_the_record_of_container_texts_is_kept_for_the_functions_that_the_walk_is_inside(monkeypatch):
+    """The walk does not use a text that it computed inside a function for the same container outside that function.
+
+    ``table`` is a list that holds a function which reads the list. Inside the function, the walk writes
+    ``recursive(<name>)`` for the function in the text of the list. Outside the function, the text of the list holds
+    the text of the function. A tuple holds the function first and the list second, so the walk computes the text of
+    the list inside the function first. The text of the tuple still holds the text that the list has outside.
+
+    The second part covers a result that is a text in one place and an exception in the other. ``helpers.D`` is a list
+    of ``x`` and ``h``. ``x`` has a text only for an alias, because its default is a numba type. ``h`` has a text only
+    without ``fold_named``. ``y`` reads ``helpers.D`` by an attribute name, the tuple ``held`` holds ``y``, and ``x``
+    reads ``held``. Outside ``x``, the list has no text in any mode, and the walk for an alias leaves it out. Inside
+    ``x``, the list has a text without ``fold_named``, because ``x`` is ``recursive(x)`` in it, and the walk raises. The
+    root reads ``held`` first and ``x`` second, so the walk computes the text of ``held`` outside ``x`` first, and it
+    still raises inside ``x``. In the third case, ``x`` does not read ``held`` itself: ``x`` calls a function that a
+    module holds, and that function reads ``held``. The walk follows such a function only with ``fold_named``. Each
+    result is the same when the record keeps nothing.
+    """
+    table = [float(number) for number in range(20)]
+    reader = _make("def f(x):\n    return len(TABLE) + x\n", TABLE=table)
+    table.append(reader)
+    inside = _hashed("list[" + ",".join([*(repr(number) for number in table[:20]), "function(recursive(f))"]) + "]")
+    outside = _canon_value(table, set())
+    assert f"TABLE={inside}" in _canon_value(reader, set()) and outside != inside
+    path = _Path()
+    expected = _hashed(f"tuple[{_canon_value(reader, set())},{outside},{outside}]")
+    assert _canon_value((reader, table, table), path) == expected
+    assert path.texts[id(table), False] == (outside, table)
+
+    class KeepsNothing(dict):
+        def __setitem__(self, key, value):
+            pass
+
+    class PathWithoutARecord(_Path):
+        def __init__(self, ids=()):
+            super().__init__(ids)
+            self.texts = KeepsNothing()
+
+    for case in ("x first", "h first", "through a module"):
+        for path_class in (_Path, PathWithoutARecord):
+            other = types.ModuleType("other")
+            other.op = _make("def f(x):\n    return OBJ.k + x\n", OBJ=object())
+            h = _make("def f(x):\n    return other.op(x)\n", other=other)
+            helpers = types.ModuleType("helpers")
+            helpers.K = 2.0
+            y = _make("def f(x, cfg):\n    return x * helpers.K + cfg.D\n", helpers=helpers)
+            held = (y, *(float(number) for number in range(20)))
+            if case == "through a module":
+                more = types.ModuleType("more")
+                more.fn = _make("def f(x):\n    return len(C) + x\n", C=held)
+                x = _make("def f(x, t=float64):\n    return more.fn(x) + t(x)\n", more=more, float64=float64)
+            else:
+                x = _make("def f(x, t=float64):\n    return len(C) + t(x)\n", C=held, float64=float64)
+            helpers.D = [x, h] if case == "x first" else [h, x]
+            root = _make("def f(x):\n    return len(A) + B(x)\n", A=held, B=x)
+            monkeypatch.setattr(fingerprint, "_Path", path_class)
+            assert "helpers.D" not in _fingerprint_function(y, set(), _FOLD_NAMED_FOR_ALIAS), case
+            with pytest.raises(_Unfingerprintable):
+                _fingerprint_function(root, set(), _FOLD_NAMED_FOR_ALIAS)
+
+
+def test_the_search_for_a_text_without_fold_named_uses_the_functions_that_the_walk_is_inside():
+    """A function has no text if it reads data on a module that has a text only without ``fold_named``.
+
+    ``helpers.D`` is a list of ``g`` and ``h``. ``g`` uses the name ``D`` and has a numba type as a default, which has a
+    text only for an alias. ``h`` calls a function that reads a value without a text, so ``h`` has a text only without
+    ``fold_named``. The walk of ``g`` for an alias finds no text for the list. It then searches for a text of the list
+    without ``fold_named``. The walk is inside ``g``, so ``g`` is ``recursive(g)`` in that text, and the list has a
+    text. The walk therefore raises. A search that started with no functions would walk ``g`` and find no text for its
+    default. The walk would then leave the list out, and two functions that differ only in ``h`` would have one
+    fingerprint.
+    """
+    other = types.ModuleType("other")
+    other.op = _make("def f(x):\n    return OBJ.k + x\n", OBJ=object())
+    helpers = types.ModuleType("helpers")
+    helpers.K = 2.0
+    g = _make("def f(x, cfg, t=float64):\n    return x * helpers.K + cfg.D + t(1)\n", helpers=helpers, float64=float64)
+    helpers.D = [g, _make("def f(x):\n    return other.op(x)\n", other=other)]
+    assert "helpers.D" not in _fingerprint_function(_make("def f(x, cfg):\n    return helpers.K + cfg.D\n",
+                                                          helpers=helpers), set(), _FOLD_NAMED_FOR_ALIAS)
+    with pytest.raises(_Unfingerprintable):
+        _fingerprint_function(g, set(), _FOLD_NAMED_FOR_ALIAS)
+
+
+def test_the_record_of_container_texts_is_kept_for_each_mode_and_holds_each_container():
+    """The record of one walk has an entry for each mode of a container, and each entry holds the container.
+
+    The text of a container depends on ``fold_named``, so the record keeps one text for each mode. The record holds
+    each container that it names, so Python cannot give the id of one to another object during the walk. A qualified
+    name can hold a lone surrogate, which UTF-8 does not encode. The hash is taken of the bytes that ``surrogatepass``
+    gives for it.
+    """
+    helpers = types.ModuleType("helpers")
+    helpers.op = math.sin
+    held = (_make("def f(x):\n    return helpers.op(x)\n", helpers=helpers), 1.0)
+    plain, named = _canon_value(held, set()), _canon_value(held, set(), True)
+    assert plain != named
+    path = _Path()
+    assert [_canon_value(held, path), _canon_value(held, path, True), _canon_value(held, path)] == [plain, named, plain]
+    assert path.texts[id(held), False] == (plain, held) and path.texts[id(held), True] == (named, held)
+
+    # Each iteration of this list makes a new list, and only the record still holds the one before it.
+    class Fresh(list):
+        def __iter__(self):
+            return ([float(number)] * 30 for number in range(8))
+
+    lists = [_hashed("list[" + ",".join([repr(float(number))] * 30) + "]") for number in range(8)]
+    assert len(set(lists)) == 8 and _canon_value(Fresh(), set()) == _hashed(f"Fresh[{','.join(lists)}]")
+
+    odd = _make("def f(x):\n    return x\n")
+    odd.__qualname__ = "\ud800"
+    content = f"tuple[{_canon_value(odd, set())},1.0]"
+    encoded = b"\xed\xa0\x80".join(part.encode("utf-8") for part in content.split("\ud800"))
+    assert "\ud800" in content and _canon_value((odd, 1.0), set()) == f"sha256({hashlib.sha256(encoded).hexdigest()})"
+
+
+def test_the_walk_for_an_alias_records_the_enum_classes_of_a_container_at_each_place(monkeypatch):
+    """The list of enum classes holds the classes of a container once for each place that holds the container.
+
+    Two enum classes with one name and the same members have one text, and numbox compares the classes that two bodies
+    with one alias read, pair by pair. A text from the record of container texts would add no class for its place.
+    Two bodies that differ only in the class at that place would then compare as one body. ``_container_text``
+    therefore does not record a container in which the walk for an alias met an enum class. ``P`` and ``Q`` hold the
+    two classes, and ``R`` is the object of ``P`` in one function and the object of ``Q`` in the other. The cases are a
+    short tuple, a long tuple, a member, a tuple in a tuple, a list, a dict and a tuple with a function that reads a
+    member.
+
+    The walk records such a container if no list is set, and a walk in another mode records it too. The walk for an
+    alias still records a container without an enum class after it has met an enum class.
+    """
+    from numbox.utils.fingerprint import _ENUM_CLASSES_MET
+
+    first, second = enum.Enum("Scale", {"A": 1}), enum.Enum("Scale", {"A": 1})
+    numbers = tuple(float(number) for number in range(20))
+
+    def walk_with_a_list(function_or_value, path=None):
+        met = []
+        token = _ENUM_CLASSES_MET.set(met)
+        try:
+            if path is None:
+                return _fingerprint_function(function_or_value, set(), _FOLD_NAMED_FOR_ALIAS), met
+            return [_canon_value(function_or_value, path, mode) for mode in (_FOLD_NAMED_FOR_ALIAS, True)], met
+        finally:
+            _ENUM_CLASSES_MET.reset(token)
+
+    wraps = [lambda held: (held, 0.0), lambda held: (held, *numbers), lambda held: (held.A, 0.0),
+             lambda held: ((held, 0.0), 1.0), lambda held: [held], lambda held: {"k": held},
+             lambda held: (_make("def f(x):\n    return E.A.value + x\n", E=held), 0.0)]
+    source = "def f(x):\n    return len(P) + len(Q) + len(R) + x\n"
+    for wrap in wraps:
+        p, q = wrap(first), wrap(second)
+        assert _canon_value(p, set(), _FOLD_NAMED_FOR_ALIAS) == _canon_value(q, set(), _FOLD_NAMED_FOR_ALIAS)
+        text, met = walk_with_a_list(_make(source, P=p, Q=q, R=p))
+        other_text, other_met = walk_with_a_list(_make(source, P=p, Q=q, R=q))
+        assert text == other_text
+        assert met == [first, second, first] and other_met == [first, second, second]
+
+        path = _Path()
+        _, met = walk_with_a_list(p, path)
+        assert met == [first]
+        assert (id(p), True) in path.texts and (id(p), _FOLD_NAMED_FOR_ALIAS) not in path.texts
+        path = _Path()
+        _canon_value(p, path, _FOLD_NAMED_FOR_ALIAS)
+        assert (id(p), _FOLD_NAMED_FOR_ALIAS) in path.texts
+
+    # Ten tuples that each hold the one before it twice have 2**10 paths to the first. The first holds the class.
+    nested = (first, 0.0)
+    for _ in range(10):
+        nested = (nested, nested)
+    _, met = walk_with_a_list(_make("def f(x):\n    return len(NESTED) + x\n", NESTED=nested))
+    assert met == [first] * 2 ** 10
+
+    calls = []
+    real = fingerprint._canon_value
+
+    def counted(value, seen, fold_named=False):
+        calls.append(value)
+        assert len(calls) < 100_000, "the walk computes the text of a shared container again"
+        return real(value, seen, fold_named)
+
+    monkeypatch.setattr(fingerprint, "_canon_value", counted)
+    nested = numbers
+    for _ in range(40):
+        nested = (nested, nested)
+    # The walk takes the globals in the order of their names, so it meets the class before the tuples.
+    _, met = walk_with_a_list(_make("def f(x):\n    return A.A.value + len(NESTED) + x\n", A=first, NESTED=nested))
+    assert met == [first]

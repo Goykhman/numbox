@@ -181,8 +181,94 @@ _MAX_REPR_INT_BITS = 2048
 #
 # The list follows the walk, and the walk takes the elements of a dict or a set in the order of their iteration. An
 # equal dict or set with another order of iteration therefore gives another list, and numbox then reports one body
-# that is registered twice as two bodies.
+# that is registered twice as two bodies. A text that _container_text takes from its record adds no class to the list.
+# _container_text therefore does not record a container in which the walk met an enum class, and the list holds the
+# classes of such a container once for each place that holds it.
 _ENUM_CLASSES_MET: contextvars.ContextVar = contextvars.ContextVar("numbox_enum_classes_met", default=None)
+
+
+class _Path(set):
+    """A ``_Path`` is the set of the ids of the functions that one walk of ``_canon_value`` is inside.
+
+    ``_fingerprint_function`` makes a new ``_Path`` each time that the walk enters a function, and so detects a
+    function that reaches itself. ``texts`` is the record of the container texts that the walk has computed with this
+    ``_Path`` (see ``_container_text``). A walk that enters one function twice makes two ``_Path`` objects, and each has
+    a record of its own. The record maps the id of a container and the mode of the walk to the text of the container
+    and to the container itself. The record holds the container, so Python cannot give the id of the container to
+    another object while the walk uses the record.
+    """
+
+    def __init__(self, ids: Iterable[int] = ()) -> None:
+        super().__init__(ids)
+        self.texts = {}
+
+
+# A walk writes sha256(<hash>) for a container whose text is longer than sha256(<hash>). This is that length.
+_HASHED_LENGTH = len("sha256()") + 2 * hashlib.sha256().digest_size
+
+
+def _container_text(value: Any, seen: set[int], fold_named: bool | str) -> str:
+    """Return the text of a tuple, a list, a set, a frozen set or a dict, for ``_canon_value``.
+
+    The text of a container holds the text of each value in it. A program can build values that share a container, and
+    the content of a shared container would be written once for each path to it. Forty tuples, each of which holds the
+    one before it twice, have 2**40 paths to the first. The function therefore returns ``sha256(<hash>)``, with the
+    SHA-256 of the text, for a text that is longer than ``sha256(<hash>)``, which has 72 characters. It returns a
+    shorter text unchanged, so a value that holds no long container has the text that it had without the rule.
+
+    The function applies the rule at every place that holds the container, including the first place. The text of a
+    container therefore depends on the content of the container, on the mode of the walk and on the functions that the
+    walk is inside. It does not depend on the order of the walk, or on whether two places hold one object or two equal
+    objects.
+
+    ``seen`` carries the record of the texts that the walk has computed with it (see :class:`_Path`). The function
+    returns the recorded text of a container that the walk meets again in the same mode. ``_fingerprint_function``
+    makes a new ``_Path``, with an empty record, each time that the walk enters a function. Each time that the walk
+    enters a function, it therefore computes the text of a container once for each mode, however many containers share
+    the container. A caller that passes a plain set starts a walk, and the function starts a record for it.
+
+    The record only avoids the second computation. The container, the mode and the functions that the walk is inside are
+    the same at both places, so the walk would compute the recorded text again. The exception is a container whose
+    content changes between the two places. The walk can run code of the program, such as the ``__getattr__`` of a
+    module. If such code changes the container or a value that the container holds, the function still returns the
+    text that it computed at the first place.
+
+    Each entry into a function starts a record of its own, because the result for a container can depend on the
+    functions that the walk is inside. ``_fingerprint_function`` writes ``recursive(<name>)`` for such a function. Data
+    on a module can also have a text inside a function and none outside it, and ``_fingerprint_module_attrs`` then
+    raises in one place and leaves the data out in the other.
+
+    The record holds no function, no enum class and no enum member. The walk enters a function each time that it meets
+    the function, and each entry computes the containers that the function reads again. A tuple that holds one function
+    twice, where that function reads the next such tuple, therefore doubles the time with each level. The walk also
+    computes the text of an enum class, with the values of its members, each time that it meets the class.
+
+    The function does not record a container in which the walk for an alias met an enum class or an enum member. The
+    class can be in the container, in a container inside it, or among the values that a function inside it reads. The
+    walk appends each such class to a list, and numbox compares the lists of two bodies with one alias pair by pair
+    (see ``_ENUM_CLASSES_MET``). A text from the record would add no class for its place. The walk therefore computes
+    such a container once for each place that holds it.
+    """
+    if not isinstance(seen, _Path):
+        seen = _Path(seen)
+    key = (id(value), fold_named)
+    if key in seen.texts:
+        return seen.texts[key][0]
+    met = _ENUM_CLASSES_MET.get()
+    classes_before = 0 if met is None else len(met)
+    if isinstance(value, (tuple, list)):
+        text = f"{_sequence_name(value)}[" + ",".join(_canon_value(v, seen, fold_named) for v in value) + "]"
+    elif isinstance(value, (set, frozenset)):
+        text = f"{type(value).__name__}[" + ",".join(sorted(_canon_value(v, seen, fold_named) for v in value)) + "]"
+    else:
+        items = sorted((_canon_value(k, seen, fold_named), _canon_value(v, seen, fold_named)) for k, v in value.items())
+        text = "dict[" + ",".join(f"{k}:{v}" for k, v in items) + "]"
+    if len(text) > _HASHED_LENGTH:
+        # A qualified name can hold a character that UTF-8 does not encode, so the hash is taken with surrogatepass.
+        text = f"sha256({hashlib.sha256(text.encode('utf-8', 'surrogatepass')).hexdigest()})"
+    if met is None or len(met) == classes_before:
+        seen.texts[key] = (text, value)
+    return text
 
 
 def _sequence_name(value: Any) -> str:
@@ -224,13 +310,8 @@ def _canon_value(value: Any, seen: set[int], fold_named: bool | str = False) -> 
         # A dtype object, as DT in np.zeros(n, dtype=DT). numba compiles in the type that it stands for, and _dtype_key
         # keeps the layout of a structured dtype. A module attribute that holds one gets the same text.
         return f"npdtype({_dtype_key(value)})"
-    if isinstance(value, (tuple, list)):
-        return f"{_sequence_name(value)}[" + ",".join(_canon_value(v, seen, fold_named) for v in value) + "]"
-    if isinstance(value, (set, frozenset)):
-        return f"{type(value).__name__}[" + ",".join(sorted(_canon_value(v, seen, fold_named) for v in value)) + "]"
-    if isinstance(value, dict):
-        items = sorted((_canon_value(k, seen, fold_named), _canon_value(v, seen, fold_named)) for k, v in value.items())
-        return "dict[" + ",".join(f"{k}:{v}" for k, v in items) + "]"
+    if isinstance(value, (tuple, list, set, frozenset, dict)):
+        return _container_text(value, seen, fold_named)
     if isinstance(value, enum.EnumMeta):
         # An enum class, as Color in Color.RED.value. numba compiles in the value of the member that the code names,
         # so the text holds the name and the value of each member. The members are sorted by name, because their order
@@ -1456,7 +1537,8 @@ def _fingerprint_function(func: FunctionType, seen: set[int], fold_named: bool |
     # A function that the walk has already entered, through recursion or a cycle, is folded by its qualified name.
     if id(func) in seen:
         return f"recursive({func.__qualname__})"
-    seen = seen | {id(func)}
+    # The walk is now inside func as well, so the new path has a record of its own (see _Path).
+    seen = _Path(seen | {id(func)})
     code = func.__code__
     cells = []
     closure_vals = {}

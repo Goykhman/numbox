@@ -618,6 +618,20 @@ as the next section explains.
 numbox reads these values when it computes the fingerprint. A program that rebinds one of them later in the same
 process, before numba compiles the code, caches code that the fingerprint does not describe.
 
+A fingerprint describes a tuple, a list, a set or a dict by the fingerprints of the values in it. If that description is
+longer than 72 characters, the fingerprint holds the SHA-256 of the description instead. A container that many
+containers share therefore adds at most 72 characters at each place that holds it. Without the hash, the fingerprint
+would hold the content of the container once for each path that leads to it. numbox also does not compute the
+description of a container once for each path that leads to it through other containers. Forty tuples, each of which
+holds the one before it twice, have 2**40 paths to the first. The time for a function that reads the last of them grows
+with the number of tuples, not with the number of paths. numbox describes a function, an enum class and an enum member
+again each time that it meets one: a function together with the containers that it reads, and an enum class together
+with the values of its members. A tuple that holds one function twice, where that function reads the next such tuple,
+therefore doubles the time with each level. numbox also computes the description of some containers once for each place
+that holds them when it computes the alias of a ``@proxy`` or ``cres`` function. These are the containers from which it
+reaches an enum class or an enum member, directly or through a function in the container. Two equal containers have the
+same description, whether they are one object or two.
+
 An edit to any of these changes the fingerprint. Such edits include those that leave numba's own key unchanged: a new
 literal or default value, a renamed attribute or global, and a new value of a global. Renaming a local variable does not
 change the fingerprint if the variable is not a parameter, no nested function reads it, and the function is not declared
