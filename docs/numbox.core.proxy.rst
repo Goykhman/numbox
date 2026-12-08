@@ -270,9 +270,11 @@ holds ``__mp_main__``. A function of the script therefore normally has one alias
 has another alias in a worker if something else that the alias holds differs there. numbox does not replace the name
 in numba's text of a numba type that the function reads, for example. That text names the script's module for
 ``types.NamedTupleClass`` of a class of the script, so a function that reads such a type has another alias in a
-worker. A program that imports the script as a module computes another alias for the function. Any change to those
-inputs renames the alias. A caller that holds ``.as_func`` as a module-level constant refers to the alias with ``_jit``
-appended, and the warning then shows that name.
+worker. A program that imports the script as a module computes another alias for the function. A function that reads a
+value without a fingerprint can also have another alias in a process that received the function by pickle. :ref:`The
+utils page gives the reason for a digest <utils_weaker_fingerprint_in_a_worker>`, and it is the same for an alias. Any
+change to those inputs renames the alias. A caller that holds ``.as_func`` as a module-level constant refers to the
+alias with ``_jit`` appended, and the warning then shows that name.
 
 numba's cache key for a caller :ref:`does not include the callees <cache_key_leaves_out>`, so numbox checks each cache
 entry as numba loads it, and discards and recompiles an entry that refers to an alias this process has not registered.
@@ -462,15 +464,27 @@ shown above, and numba compiles the caller again. Both occur in every such proce
 affected, and its cache entry loads in every process.
 
 The alias holds a builtin function, a NumPy ufunc, a numba type, and a function or a class of NumPy, numba, numbox or
-the standard library, wherever the function or a function that it calls reads one. Two functions that differ only in
-such a value, as in ``K = math.sin`` and ``K = math.cos``, therefore have an alias and a cache entry each, whether one
-process creates both or each of two processes creates one. The alias also holds how a jitted function, a
-``@vectorize`` function, a ``cres`` function or a ``@register_jitable`` function that the body calls was compiled. For a
-jitted function, that is its options and the types that it was declared with. It is also the name of its pipeline class,
-if the function compiles with a ``pipeline_class`` other than numba's default. For a ``@vectorize`` function, it is also
-the identity. For a ``cres`` function, it is the signature, the options and the ``locals``. For a ``@register_jitable``
-function, it is the options that ``@register_jitable`` was given. The alias does not hold the implementation of an
-``@overload`` that you wrote for a plain Python function.
+the standard library, if the function or a function that it calls reads one by a bare name or as an attribute of a
+module of your own. Two functions that differ only in such a value, as in ``K = math.sin`` and ``K = math.cos``,
+therefore have an alias and a cache entry each, whether one process creates both or each of two processes creates one.
+If the function reads such a value directly on a module of one of these libraries, as in ``math.sin(x)`` or
+``np.sum(x)``, the value adds nothing to the alias while that module holds it under the value's own name. After a
+program has assigned to the name, the alias holds the value that the name holds. The alias of a function that calls
+``math.sin(x)`` therefore changes after a program runs ``math.sin = math.cos``. A function or a class of one of these
+libraries has a name only while its own module holds it under its own name. After a program has exchanged two names, as
+in ``math.sin, math.cos = math.cos, math.sin``, neither function has a name, and the alias holds only the kind of the
+value. numbox then compares the functions that two bodies read, as described below. A name that the function's module
+does not define and that Python finds in ``builtins``, such as ``abs`` in ``abs(x)``, follows the same rule. The alias
+also holds a numba type that the function reads directly on such a module, as in ``numba.float64(x)``.
+:ref:`numbox.utils.fingerprint <utils_fingerprint>` lists what the alias holds, and describes the exception for a module
+that defines a module-level ``__getattr__``.
+
+The alias also holds how a jitted function, a ``@vectorize`` function, a ``cres`` function or a ``@register_jitable``
+function that the body calls was compiled. For a jitted function, that is its options and the types that it was declared
+with. It is also the name of its pipeline class, if the function compiles with a ``pipeline_class`` other than numba's
+default. For a ``@vectorize`` function, it is also the identity. For a ``cres`` function, it is the signature, the
+options and the ``locals``. For a ``@register_jitable`` function, it is the options that ``@register_jitable`` was
+given. The alias does not hold the implementation of an ``@overload`` that you wrote for a plain Python function.
 
 For a ``@guvectorize`` function, a ``@stencil`` function and a jitclass that the body calls, the alias holds the code of
 the kernel or of each method, and what that code reads. An edit to the code of such a function in another file therefore
@@ -495,7 +509,13 @@ local variable. Among those kinds are a ``@guvectorize`` function, a ``@stencil`
 of another kind that they read in such a way, for example a class. It also does not detect two functions that differ
 only in the ``@overload`` implementation of a plain function with a fingerprint, or only in such an option of a
 ``@register_jitable`` function with a fingerprint. The same holds for two functions that differ only in the code of two
-pipeline classes with one name in one module.
+pipeline classes with one name in one module. numbox detects an assignment to a name of NumPy, numba, numbox or the
+standard library, such as ``math.sin = math.cos``, only for a function that reads the name directly on the module, as in
+``math.sin(x)``. It does not detect two functions that differ only in such an assignment if they read the name in
+another way, for example on a module that they take as a default argument, as in ``def f(x, m=math)``. numbox also does
+not detect two functions that differ only in a module attribute that they read with ``getattr`` or ``hasattr``, as in
+``getattr(config, "SCALE")``. The same holds if they pass the module to a function as an argument, as in
+``scale(config, x)``, and that function reads the attribute on its parameter, as in ``m.SCALE``.
 
 .. _proxy_rebound_global:
 

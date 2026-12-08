@@ -1133,6 +1133,38 @@ def test_the_walk_names_the_variable_and_the_function_that_hold_each_numbox_func
     ]))
 
 
+def test_reachable_aliases_reads_a_name_that_the_globals_lack_on_builtins(monkeypatch):
+    """``_reachable_aliases`` follows a name that a function's globals lack to the value that ``builtins`` holds.
+
+    numba reads such a name on the ``builtins`` module. A caller therefore holds a numbox function that a program
+    assigned to a name of that module. A caller that uses the name only on another object, as in
+    ``other.numbox_test_held(x)``, does not hold it.
+    """
+    import builtins
+
+    from numba.core.types import float64
+
+    from numbox.utils.fingerprint import _reachable_aliases
+    from numbox.utils.highlevel import cres
+
+    def body(x):
+        return x + 1.0
+
+    one = cres(float64(float64))(body)
+
+    def caller(x):
+        return numbox_test_held(x)  # noqa: F821
+
+    def as_an_attribute(x, other):
+        return other.numbox_test_held(x)
+
+    here = f"{__name__}.{caller.__qualname__.rsplit('.', 1)[0]}"
+    assert _reachable_aliases(caller) == ()
+    monkeypatch.setattr(builtins, "numbox_test_held", one, raising=False)
+    assert _reachable_aliases(caller) == (f"{one._numbox_jit_alias} as numbox_test_held in {here}.caller",)
+    assert _reachable_aliases(as_an_attribute) == ()
+
+
 @pytest.mark.parametrize("kind", [
     "vectorize", "guvectorize", "stencil", "jitclass method", "jitclass static method", "jitclass property",
     "jitclass setter", "jitclass constructor",
@@ -2959,6 +2991,138 @@ def test_cached_bodies_that_differ_in_a_function_of_math_or_numpy_have_an_alias_
         assert fields["ALIASES"] == str(len(names.split())), fields
         assert fields["LOADED"] == loaded, fields
         assert fields["WARNINGS"] == "", fields
+
+
+def _write_library_name_scenario(tmp_path):
+    """Write a probe whose cached bodies read a library through one of its names, and return the probe.
+
+    The first body reads ``math.sin``. The second reads a name that its globals lack and that Python finds in
+    ``builtins``. The third reads a numba type that a module of numbox holds. With ``ASSIGN=yes``, the program assigns
+    another value to each name before it decorates the bodies, as in ``math.sin = math.cos``. ``BODY`` selects
+    ``@proxy`` or ``cres``. The probe prints the value of each body for the argument ``-1.5``, the aliases, and whether
+    numba loaded each body from the cache.
+    """
+    probe = tmp_path / "library_name.py"
+    probe.write_text(textwrap.dedent('''
+        """Cached bodies that read a library through one of its names.
+
+        The decorator of a @proxy function must not be above line 8 of its file.
+        """
+        import builtins
+        import math
+        import os
+        import warnings
+
+        from numba.core.types import float64
+
+        from numbox.core.proxy.proxy import proxy
+        from numbox.utils import clock
+        from numbox.utils.highlevel import cres
+
+        if os.environ["BODY"] == "cres":
+            DECORATOR = cres(float64(float64), cache=True)
+        else:
+            DECORATOR = proxy(float64(float64), jit_options={"cache": True})
+        builtins.numbox_probe_op = math.sin
+        if os.environ["ASSIGN"] == "yes":
+            builtins.numbox_probe_op = math.cos
+            math.sin = math.cos
+            clock.int64 = float64
+
+
+        @DECORATOR
+        def through_math(x):
+            return math.sin(x)
+
+
+        @DECORATOR
+        def through_builtins(x):
+            return numbox_probe_op(x)
+
+
+        @DECORATOR
+        def through_a_type(x):
+            return clock.int64(x) + 0.5
+
+
+        bodies = [through_math, through_builtins, through_a_type]
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            print("RESULTS", *[round(body(-1.5), 6) for body in bodies], flush=True)
+        dispatchers = [getattr(body, "as_func", body)._numbox_dispatcher for body in bodies]
+        print("ALIASES", *[getattr(body, "_numbox_jit_alias", None) or body._numbox_proxy_alias for body in bodies])
+        print("LOADED", *["loaded" if sum(d.stats.cache_hits.values()) else "compiled" for d in dispatchers])
+        print("WARNINGS", " ".join(sorted({w.category.__name__ for w in caught})))
+        print("DONE ok", flush=True)
+    ''').lstrip("\n"), encoding="utf-8")
+    return probe
+
+
+@pytest.mark.parametrize("body", ["proxy", "cres"])
+def test_a_cached_body_is_not_loaded_after_a_program_assigns_to_a_name_of_a_library_that_it_reads(tmp_path, body):
+    """A cached body that reads a name of a library gets another alias and cache entry after an assignment to the name.
+
+    The first run caches three bodies. The second run assigns to the names before it decorates the same bodies, as
+    in ``math.sin = math.cos``. numba compiles the value that a name holds into the body, so the second run must not
+    load the code of the first. Each body has another alias in the second run, compiles again and returns the value of
+    the assigned function or type. The third and the fourth run load the entries of the first and of the second.
+    """
+    probe = _write_library_name_scenario(tmp_path)
+    env = _probe_env(tmp_path, "nbcache")
+    env["BODY"] = body
+    as_the_libraries_are, after_the_assignments = "-0.997495 -0.997495 -0.5", "0.070737 0.070737 -1.0"
+    aliases = {}
+    for assign, results, loaded in (
+        ("no", as_the_libraries_are, "compiled compiled compiled"),
+        ("yes", after_the_assignments, "compiled compiled compiled"),
+        ("no", as_the_libraries_are, "loaded loaded loaded"),
+        ("yes", after_the_assignments, "loaded loaded loaded"),
+    ):
+        env["ASSIGN"] = assign
+        fields = _fields(_run_probe(probe, env))
+        assert fields["RESULTS"] == results, f"with ASSIGN={assign}, a body ran code compiled for another value\n{fields}"
+        assert fields["LOADED"] == loaded, fields
+        assert fields["WARNINGS"] == "", fields
+        assert aliases.setdefault(assign, fields["ALIASES"]) == fields["ALIASES"], "an alias differs between two runs"
+    for unchanged, assigned in zip(aliases["no"].split(), aliases["yes"].split()):
+        assert unchanged != assigned, "a body kept its alias after the assignment"
+
+
+def test_the_fingerprint_of_a_body_does_not_depend_on_which_submodules_of_numba_are_loaded(tmp_path):
+    """The fingerprint that numbox hashes into an alias is the same before and after numba loads ``numba.np.linalg``.
+
+    numba loads that module when it first compiles a function, and the package ``numba.np`` then holds it as
+    ``linalg``. The module holds NumPy as ``np``. A body that reads ``nb.float64`` and ``np.linalg.norm`` uses the names
+    ``np`` and ``linalg``, but it reads neither on ``numba``. A walk that followed those names from ``numba`` would fold
+    ``nb.np.linalg.np`` only in a process that has compiled a function, and the body would have two aliases.
+    """
+    probe = tmp_path / "loaded_submodules.py"
+    probe.write_text(textwrap.dedent('''
+        import importlib
+        import sys
+
+        import numba as nb
+        import numpy as np
+
+        from numbox.core.proxy.proxy import _body_fingerprint
+
+
+        def body(x):
+            return nb.float64(np.linalg.norm(x)) + nb.types.float64(x[0])
+
+
+        print("LOADED_BEFORE", "yes" if "numba.np.linalg" in sys.modules else "no")
+        before = _body_fingerprint(body)
+        importlib.import_module("numba.np.linalg")
+        print("SAME", "yes" if _body_fingerprint(body) == before else "no")
+        print("FOLDED", "yes" if "nb.float64=numbatype(" in before and "nb.types.float64=numbatype(" in before else "no")
+        print("DONE ok", flush=True)
+    ''').lstrip("\n"), encoding="utf-8")
+    fields = _fields(_run_probe(probe, _probe_env(tmp_path, "nbcache")))
+    if fields["LOADED_BEFORE"] == "yes":
+        pytest.skip("this numba loads numba.np.linalg before it compiles a function")
+    assert fields["SAME"] == "yes", "the fingerprint changed after numba.np.linalg was loaded"
+    assert fields["FOLDED"] == "yes", "the fingerprint lacks a type that the body reads directly on numba"
 
 
 def _write_linked_helper_scenario(tmp_path, offset):

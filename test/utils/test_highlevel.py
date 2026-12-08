@@ -653,6 +653,31 @@ def test_a_struct_method_identity_follows_an_attribute_that_a_module_level_getat
     assert identities[0] != identities[1]
 
 
+def test_a_struct_method_identity_does_not_follow_a_global_name_from_a_library_in_ns():
+    """The identity does not change when a library in ``ns`` loads a submodule under a name that the method loads.
+
+    ``package`` stands for ``numba``, which loads ``numba.np.linalg`` when it first compiles a function. That module
+    holds NumPy as ``np``. The method loads ``np`` as a global and reads no attribute of that name, so it cannot read
+    ``package.np``. An identity that followed the name would differ between a process that built the struct before the
+    first compilation and one that built it after, and the struct would be compiled once for each identity.
+    """
+    import types
+
+    import numpy as np
+
+    package = types.ModuleType("numba.fake_package")
+    package.SCALE = 2.0
+    scope = {}
+    exec("def method(self):\n    return package.SCALE * np.linalg.norm(self.x)\n", scope)  # nosec B102 - fixed snippet
+    user_ns = {"package": package, "np": np}
+    before = _method_identity(scope["method"], user_ns)
+    assert before[1] and before[0].endswith(";ns;module_attrs=[package.SCALE=2.0]")
+    package.np = types.ModuleType("numba.fake_package.np")
+    package.np.linalg = types.ModuleType("numba.fake_package.np.linalg")
+    package.np.linalg.np, package.np.linalg.SCALE = np, 5.0
+    assert _method_identity(scope["method"], user_ns) == before
+
+
 def test_a_struct_method_identity_gains_no_part_when_ns_provides_no_module_attribute():
     """A method whose ``ns`` holds no module that it reads an attribute of keeps the identity that it had.
 

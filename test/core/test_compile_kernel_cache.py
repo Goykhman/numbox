@@ -10,6 +10,7 @@ of a compiled dispatcher in one process. Some tests run a probe script in two or
 cached kernel file. The last test checks that the record of passed return-type checks is keyed on the jit options.
 test_compile_kernel.py tests the other inputs of the digest and the cache in general.
 """
+import builtins
 import json
 import os
 import subprocess
@@ -620,6 +621,27 @@ def test_references_self_cached_through_container_global():
 def test_references_self_cached_through_module_attribute():
     """_references_self_cached follows a module attribute to the ``cache=True`` dispatcher."""
     assert _references_self_cached(_formula_module_attr, set()) is True
+
+
+def test_references_self_cached_through_a_name_that_builtins_holds(monkeypatch):
+    """_references_self_cached follows a name that the formula's globals lack to the value that ``builtins`` holds.
+
+    numba reads such a name on the ``builtins`` module, and a program can assign a ``cache=True`` dispatcher to it.
+    A formula that calls ``abs`` reaches no such dispatcher while ``builtins`` holds its own function under that name.
+    A formula that uses the name only on another object, as in ``other.abs(x)``, does not read it on ``builtins``.
+    """
+    def formula(x):
+        return abs(x)
+
+    def as_an_attribute(x, other):
+        return other.abs(x)
+
+    assert _references_self_cached(formula, set()) is False
+    monkeypatch.setattr(builtins, "abs", _cached_formula)
+    assert _references_self_cached(formula, set()) is True
+    assert _references_self_cached(as_an_attribute, set()) is False
+    hidden = types.FunctionType(formula.__code__, {"abs": _plain_formula})
+    assert _references_self_cached(hidden, set()) is False
 
 
 def test_default_arg_cached_dispatcher_makes_unit_uncacheable():

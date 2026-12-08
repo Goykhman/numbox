@@ -66,17 +66,23 @@ def _body_fingerprint(func, opaque=None):
     such as ``cfg.SCALE`` or ``helpers.op``. The docstring is one of the constants, so an edit to the docstring alone
     changes the fingerprint. numba compiles some values by their identity: a builtin function, a ufunc, a numba type, an
     ``@intrinsic`` of numba or numbox, and a function or a class of NumPy, numba, numbox or the standard library. The
-    fingerprint holds such a value by its name or by its type wherever the body reads it
-    (``numbox.utils.fingerprint._identity_text``). It holds a placeholder for the type of any other value that has no
-    form stable across processes. Two kinds of value are the exception, and numbox walks them as it walks the body: the
-    definition function of an ``@intrinsic`` of the user's, and a function without a fingerprint that the body calls.
-    The fingerprint therefore holds what such a function reads. For a ``@guvectorize`` function, a ``@stencil`` function
-    and a jitclass, numbox walks the kernel or each method in the same way. If ``opaque`` is a list, each value that has
-    a placeholder and each such intrinsic is appended to it. Each ``@guvectorize`` function, ``@stencil`` function and
-    jitclass is appended to it as well, because no text describes how numba compiles the value itself. Each enum class
-    that the walk meets is appended to it after those values, because two enum classes with one qualified name and the
-    same members have one text. :func:`_publish_cfunc_alias` compares the values in ``opaque`` to distinguish a second
-    body from the same body registered twice.
+    fingerprint holds such a value by its name or by its type (``numbox.utils.fingerprint._identity_text``). An
+    attribute that the body reads directly on a module of one of these libraries, such as ``math.sin`` in
+    ``math.sin(x)``, adds nothing while the module holds the value under the value's own name. It adds the value that
+    the name holds after a program has assigned to the name. A name that Python finds in ``builtins``, such as ``abs``,
+    follows the same rule. ``numbox.utils.fingerprint._fingerprint_module_attrs`` implements it. The fingerprint holds a
+    placeholder for the type of any other value that has no form stable across processes. Some kinds of value are the
+    exception. numbox walks the definition function of an ``@intrinsic`` of the user's, and a function without a
+    fingerprint that the body calls, as it walks the body. The fingerprint therefore holds what such a function reads.
+    For a ``@guvectorize`` function, a ``@stencil`` function and a jitclass, numbox walks the kernel or each method in
+    the same way. numbox also walks the values in a tuple, a list, an enum class or an enum member without a
+    fingerprint. It walks the items of a dict without a fingerprint if every key has a fingerprint and no two keys have
+    the same one. If ``opaque`` is a list, each value that has a placeholder and each such intrinsic is appended to it.
+    Each ``@guvectorize`` function, ``@stencil`` function and jitclass is appended to it as well, because no text
+    describes how numba compiles the value itself. Each enum class that the walk meets is appended to it after those
+    values, because two enum classes with one qualified name and the same members have one text.
+    :func:`_publish_cfunc_alias` compares the values in ``opaque`` to distinguish a second body from the same body
+    registered twice.
     """
     # The strict walker raises on the first value that has no canonical form, such as a class of the user's own or an
     # @intrinsic of the user's. The best-effort walker then folds every value that it can canonicalize, and it folds

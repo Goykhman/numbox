@@ -1325,6 +1325,77 @@ def test_bodies_that_differ_in_a_module_attribute_get_an_alias_each(kind, walk):
     assert (call_first(at), call_second(at)) == wanted, "a jitted caller ran the body of the other function"
 
 
+@pytest.mark.parametrize("decorator", ["proxy", "cres"])
+@pytest.mark.parametrize("form", ["math", "numpy", "builtins", "type"])
+def test_bodies_get_an_alias_each_after_a_program_assigns_to_a_name_of_a_library(decorator, form, monkeypatch):
+    """Two bodies with one source get two aliases if a program assigns to a name of a library between them.
+
+    ``math.sin = math.cos`` is such an assignment. numba compiles the function that the name holds when it compiles
+    the body. If both bodies had one alias, numbox would take the second for the first registered again, and a caller
+    compiled afterwards would call the second body for the first. The forms are a function of ``math``, a ufunc of
+    NumPy, a name that the body's globals lack and that Python finds in ``builtins``, and a numba type that a module
+    of numbox holds.
+    """
+    import builtins
+
+    from numbox.core.proxy.proxy import AliasCollisionWarning
+    from numbox.utils import clock
+    from numbox.utils.highlevel import cres
+
+    at = -1.5
+    sine, cosine = math.sin(at), math.cos(at)
+    decorate = cres(float64(float64)) if decorator == "cres" else proxy(float64(float64))
+    if form == "builtins":
+        monkeypatch.setattr(builtins, "numbox_test_op", math.sin, raising=False)
+
+    def make():
+        if form == "math":
+            @decorate
+            def body(x):
+                return math.sin(x)
+        elif form == "numpy":
+            @decorate
+            def body(x):
+                return np.sin(x)
+        elif form == "builtins":
+            @decorate
+            def body(x):
+                return numbox_test_op(x)  # noqa: F821
+        else:
+            @decorate
+            def body(x):
+                return clock.int64(x) + 0.5
+        return body
+
+    holder, name, assigned, wanted = {
+        "math": (math, "sin", math.cos, (sine, cosine)),
+        "numpy": (np, "sin", np.cos, (sine, cosine)),
+        "builtins": (builtins, "numbox_test_op", math.cos, (sine, cosine)),
+        "type": (clock, "int64", float64, (-0.5, -1.0)),
+    }[form]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", AliasCollisionWarning)
+        first = make()
+        monkeypatch.setattr(holder, name, assigned)
+        second = make()
+    aliases = [getattr(body, "_numbox_jit_alias", None) or body._numbox_proxy_alias for body in (first, second)]
+    # numbox adds a number to the name of the second of two cres functions that share an alias, so the test compares
+    # the hashes in the two names.
+    hashes = [re.search(r"_([0-9a-f]{16})(_|$)", alias).group(1) for alias in aliases]
+    assert hashes[0] != hashes[1], f"the two bodies computed one alias: {aliases}"
+
+    @njit(float64(float64))
+    def call_first(x):
+        return first(x)
+
+    @njit(float64(float64))
+    def call_second(x):
+        return second(x)
+
+    assert (first(at), second(at)) == pytest.approx(wanted)
+    assert (call_first(at), call_second(at)) == pytest.approx(wanted), "a jitted caller ran the body of the other"
+
+
 @pytest.mark.parametrize("kind", ["ufunc", "jitable", "data", "enum"])
 def test_cres_functions_that_differ_in_a_module_attribute_get_a_name_each(kind):
     """Two ``cres`` functions with one source that read different values through a module do not share an alias.

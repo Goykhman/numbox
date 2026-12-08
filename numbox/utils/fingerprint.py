@@ -1,27 +1,31 @@
 """Fingerprints of Python functions and values: texts that describe them and are the same in every process.
 
 numbox hashes fingerprints into the names of the code that it generates and caches, so that a change to a user's
-function produces new code. ``_fingerprint_function`` folds a function's module and qualified name, and its code
-objects with their bytecode, constants and names. It also folds the function's default values and closure values, the
-values of the globals that it reads, and the data and dispatchers that it reads as module attributes. It descends into
-the functions and dispatchers among those values, and it stops at a cycle. Two functions with the same source but
-different captured values therefore have different fingerprints, whereas a hash of the bare code object would be the
-same for both. ``_canon_value`` returns the text for one value and raises ``_Unfingerprintable`` for a value that has
-no text that means the same thing in another process. The caller decides how to proceed in that case: some callers
-compile the code without a cache, and ``@proxy`` and ``digest`` name the code with
+function produces new code. ``_fingerprint_function`` folds a function's module and qualified name, and its code objects
+with their bytecode, constants and names. It also folds the function's default values and closure values, the values of
+the globals that it reads, and the data and dispatchers that it reads as module attributes. It descends into the
+functions and dispatchers among those values, and it stops at a cycle. Python finds a name that the function's globals
+lack, such as ``abs``, in ``builtins``. The walk folds such a name as an attribute of that module. Two functions with
+the same source but different captured values therefore have different fingerprints, whereas a hash of the bare code
+object would be the same for both. ``_canon_value`` returns the text for one value and raises ``_Unfingerprintable`` for
+a value that has no text that means the same thing in another process. The caller decides how to proceed in that case:
+some callers compile the code without a cache, and ``@proxy`` and ``digest`` name the code with
 ``_fingerprint_function_best_effort``, which never raises. ``make_structref``, ``compile_kernel``, the work builder,
 ``@proxy`` and ``digest`` use the module, which also resolves the jit options that their names fold.
 
 With ``fold_named``, the walk also folds a function or a class that a module attribute holds. A function that numba
 compiles from the function's own content, such as a ``@register_jitable`` function, gets the text that ``_canon_value``
 gives it. A function or a class that numba compiles from an implementation of its own, such as ``numpy.sin``, gets the
-name that ``_named_value_text`` gives it. ``make_structref``, ``compile_kernel``, the work builder and ``digest`` pass
-``fold_named`` and hash the text into the name of cached code. ``@proxy`` and ``cres`` pass ``_FOLD_NAMED_FOR_ALIAS``
-and hash the text into an alias. With that value, such a function or class, a ufunc, a builtin function and a numba type
-also have a text where a function reads them by a bare name.
+name that ``_named_value_text`` gives it. Such a value adds nothing where the function reads it directly on a module of
+the value's own package that holds it under the value's own name, as in ``np.sin(x)``. ``make_structref``,
+``compile_kernel``, the work builder and ``digest`` pass ``fold_named`` and hash the text into the name of cached code.
+``@proxy`` and ``cres`` pass ``_FOLD_NAMED_FOR_ALIAS`` and hash the text into an alias. With that value, such a function
+or class, a ufunc, a builtin function and a numba type also have a text where a function reads them in a global, a
+closure variable or a default.
 
 ``_type_identity`` and ``_signature_identity`` return the texts for a numba type and a numba signature.
 """
+import builtins
 import contextvars
 import ctypes
 import dis
@@ -36,7 +40,7 @@ from functools import lru_cache
 from importlib.machinery import ModuleSpec
 from inspect import CO_VARARGS, CO_VARKEYWORDS
 from types import BuiltinFunctionType, CodeType, FunctionType, MethodType, ModuleType
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Collection, Iterable, Optional, Sequence
 
 import numpy as np
 
@@ -126,19 +130,12 @@ def _dtype_key(dtype: np.dtype) -> str:
 _ABSENT_ALIASES: set[str] = set()
 
 
-# The value of fold_named with which digest asks for a fingerprint. The walk folds the same values as with fold_named,
-# except that it leaves out an @intrinsic that a module attribute holds and that has no name, in which case fold_named
-# raises. A struct, a kernel or a derive that reads such an intrinsic compiles without a cache, because the intrinsic
-# has no fingerprint. A digest cannot disable caching. If the walk raised, digest would compute the text without
-# fold_named, which leaves out every function, class and type that a module attribute holds, not only the intrinsic.
-_FOLD_NAMED_FOR_DIGEST = "digest"
-
 # The value of fold_named with which @proxy and cres ask for the fingerprint that they hash into an alias. The walk
 # folds the same values as with fold_named. _canon_value also returns the text of _identity_text for a value that it
 # otherwise raises for. It does so wherever the walk meets the value: in a global, a closure variable, a default or a
 # tuple, of the function or of a function that it calls. A struct, a kernel or a derive compiles without a cache when
-# its function reads such a value by a bare name, so its fingerprint needs no text for the value. A function behind an
-# alias is cached under the alias, so two functions that differ only in such a value need two aliases.
+# its function reads such a value in one of these places, so its fingerprint needs no text for the value. A function
+# behind an alias is cached under the alias, so two functions that differ only in such a value need two aliases.
 _FOLD_NAMED_FOR_ALIAS = "alias"
 
 
@@ -461,11 +458,12 @@ def _is_held_by_its_own_package(holder: Any, value: Any) -> bool:
     """Return whether the module named ``holder`` belongs to the top-level package of ``value``.
 
     ``value`` is a function, a class, a dispatcher or an ``@intrinsic`` that ``_named_value_text`` names, or the name of
-    a module. A package holds its own functions and classes in the same way in every process that imports it, as
-    ``numpy.add``, ``numpy.sum``, ``numpy.strings.add`` and ``math.sqrt`` show. Such an attribute therefore adds nothing
-    to a fingerprint. ``_fingerprint_module_attrs`` applies the same test to a submodule that its own package holds,
-    such as ``numpy.linalg``, and its docstring gives the reason. The top-level package is the part of a dotted name
-    before the first dot, so ``numpy_extras.ops`` is not a module of ``numpy``.
+    a module. A package holds its own functions, classes and submodules in the same way in every process that imports
+    it, unless a program assigns to one of its names. ``numpy.add``, ``numpy.sum``, ``numpy.strings.add``,
+    ``math.sqrt`` and ``numpy.linalg`` are such attributes. ``_fingerprint_module_attrs`` decides from this test, and
+    from how the code reads the attribute, whether the attribute adds anything to a fingerprint. Its docstring gives
+    the rule. The top-level package is the part of a dotted name before the first dot, so ``numpy_extras.ops`` is not a
+    module of ``numpy``.
     """
     if type(value) is str:
         home = value
@@ -549,11 +547,7 @@ def _declared_types_text(value: Any) -> str:
         loops = ";loops=[" + ",".join(value.types) + "]" if getattr(value, "_frozen", False) else ""
         identity = getattr(value, "identity", None)
         return loops if identity is None else f"{loops};identity={identity!r}"
-    text = _declared_locals_text(value) + _pipeline_text(value)
-    if not getattr(value, "_can_compile", True):
-        signatures = (_signature_identity(_process_stable(sig))[0] for sig in value.nopython_signatures)
-        text += ";signatures=[" + ",".join(signatures) + "]"
-    return text
+    return _declared_locals_text(value) + _pipeline_text(value) + _declared_signatures_text(value)
 
 
 def _nested_code(code: CodeType, name: str) -> Optional[CodeType]:
@@ -648,6 +642,18 @@ def _pipeline_text(value: Any) -> str:
     return _pipeline_class_text(getattr(getattr(value, "_compiler", None), "pipeline_class", None))
 
 
+def _declared_signatures_text(value: Any) -> str:
+    """Return the text for the signatures that a dispatcher was declared with, or ``""`` if it compiles on demand.
+
+    :func:`_declared_types_text` describes the text. Raises ``_Unfingerprintable`` for a type that ``_process_stable``
+    rejects.
+    """
+    if getattr(value, "_can_compile", True):
+        return ""
+    signatures = (_signature_identity(_process_stable(sig))[0] for sig in value.nopython_signatures)
+    return ";signatures=[" + ",".join(signatures) + "]"
+
+
 def _pipeline_class_text(pipeline: Any) -> str:
     """Return the text for a ``pipeline_class`` that numba compiles a function with, or ``""`` for numba's default.
 
@@ -667,19 +673,35 @@ def _declared_types_best_effort(value: Any) -> str:
     fingerprint, or ``""``.
 
     numba compiles a call of such a function with those types, so the weaker fingerprint holds them, as the full
-    fingerprint that ``digest`` computes with ``_FOLD_NAMED_FOR_DIGEST`` does. The alias of a ``@proxy`` function
-    already identifies its options, so the text is empty for such a function. A declared type that ``_process_stable``
-    rejects also makes the text empty, and the function then keeps the text of its Python function and its options.
+    fingerprint does with ``fold_named``. ``digest`` folds the text for a function that it hashes with the weaker
+    fingerprint. The alias of a ``@proxy`` function already identifies its options, so the text is empty for such a
+    function. A declaration without a text is left out, and the text keeps the others, as
+    :func:`_declared_types_with_a_text` describes.
     """
     if not isinstance(value, (Dispatcher, DUFunc)):
         return ""
     proxy_alias = getattr(value, "_numbox_proxy_alias", None)
     if proxy_alias is not None and proxy_alias not in _ABSENT_ALIASES:
         return ""
-    try:
-        return _declared_types_text(value)
-    except _Unfingerprintable:
-        return ""
+    return _declared_types_with_a_text(value)[0]
+
+
+def _declared_types_with_a_text(value: Any) -> tuple[str, bool]:
+    """Return the text of each declaration of a dispatcher that has a text, and whether every declaration has one.
+
+    :func:`_declared_types_text` raises if one of the ``locals``, the pipeline and the signatures has no text. The
+    weaker fingerprint keeps the text of the others. A function that was declared with ``locals`` and with a pipeline
+    that is not a class therefore keeps its ``locals``. Each declaration of a ``@vectorize`` function has a text.
+    """
+    if isinstance(value, DUFunc):
+        return _declared_types_text(value), True
+    texts, complete = [], True
+    for declaration in (_declared_locals_text, _pipeline_text, _declared_signatures_text):
+        try:
+            texts.append(declaration(value))
+        except _Unfingerprintable:
+            complete = False
+    return "".join(texts), complete
 
 
 def _ctypes_func_key(value: Any) -> str:
@@ -795,6 +817,35 @@ def _loaded_global_names(code: CodeType) -> set[str]:
     return names
 
 
+def _attribute_names(code: CodeType) -> set[str]:
+    """Return the names that ``code`` and its nested code objects use in another way than as a global.
+
+    ``cfg.SCALE`` and ``m.config`` give ``SCALE`` and ``config``. The names come from the opcodes that take a name and
+    that :func:`_loaded_global_names` does not count: an attribute that the code reads, stores or deletes, and an
+    import. A name that the code only loads as a global, such as ``np`` in ``np.sqrt(x)``, is not in the result. The
+    code reads no attribute of that name on any object.
+    """
+    names: set[str] = set()
+    for instr in dis.get_instructions(code):
+        if instr.opcode in dis.hasname and instr.opname not in _GLOBAL_NAME_OPS and isinstance(instr.argval, str):
+            names.add(instr.argval)
+    for c in code.co_consts:
+        if isinstance(c, CodeType):
+            names |= _attribute_names(c)
+    return names
+
+
+def _read_through_builtins(func: FunctionType, names: Iterable[str]) -> dict[str, Any]:
+    """Return what the ``builtins`` module holds under each of ``names`` that the globals of ``func`` do not hold.
+
+    ``names`` are names that the code of ``func`` loads as globals. numba reads such a name in the function's globals
+    and, if they do not hold it, on the ``builtins`` module (``numba.core.interpreter.Interpreter.get_global_value``).
+    ``abs`` in ``abs(x)`` is such a name in a module that defines no ``abs``.
+    """
+    held = vars(builtins)
+    return {name: held[name] for name in names if name not in func.__globals__ and name in held}
+
+
 def _attribute_paths(code: CodeType) -> set[str]:
     """Return the dotted paths that ``code`` and its nested code objects read on a global or a closure variable.
 
@@ -899,7 +950,9 @@ def _has_fingerprint(value: Any, seen: set[int]) -> bool:
 def _fingerprint_module_attrs(referenced: set[str], namespace: dict, seen: set[int],
                               fold_named: bool | str = False,
                               opaque_text: Optional[Callable[[Any], str]] = None,
-                              paths: Sequence[str] = ()) -> str:
+                              paths: Sequence[str] = (),
+                              builtin_reads: Optional[dict[str, Any]] = None,
+                              attribute_names: Optional[Collection[str]] = None) -> str:
     """Return the text for the module attributes that a function reads, such as ``cfg.SCALE``, or an empty string.
 
     ``_fingerprint_function`` folds the globals that a function reads, but not a value that it reads through a module,
@@ -915,6 +968,13 @@ def _fingerprint_module_attrs(referenced: set[str], namespace: dict, seen: set[i
     dict, and an enum class or a member of one. Without ``fold_named``, the function leaves out any other value, and any
     of these values that has no fingerprint.
 
+    ``builtin_reads`` maps each name that the function's code loads as a global and that the function's globals lack
+    to the value that the ``builtins`` module holds under it, as :func:`_read_through_builtins` returns them. numba
+    reads such a name on that module. The function therefore folds each of them as an attribute that the code reads
+    directly on ``builtins``, under the prefix ``<builtins>``, by the rules below. ``abs`` and ``len`` add nothing.
+    ``IOError`` adds the name of ``OSError``, the class that it holds. A name that a program assigned to adds the value
+    that it holds, as ``<builtins>.abs=builtin(math.sin)`` after ``builtins.abs = math.sin``.
+
     With ``fold_named``, the function folds three more kinds of value.
 
     The first kind is a value that numba compiles from the value's own content: a plain Python function, which numba
@@ -925,10 +985,9 @@ def _fingerprint_module_attrs(referenced: set[str], namespace: dict, seen: set[i
     with ``fold_named`` it raises. A ``@guvectorize`` function, a ``@stencil`` function and an ``@intrinsic`` never have
     a fingerprint. Without ``fold_named`` they are left out, and with it they raise. A struct method, a formula or a
     derive then compiles without a cache. Its code is therefore never loaded from a cache after ``helpers.op``, or the
-    function that it holds, has changed. ``digest`` cannot disable caching. It computes the text again without
-    ``fold_named``, which leaves such a value out, so code named after a digest is still loaded after such a change.
-    For an ``@intrinsic``, ``digest`` asks first with ``_FOLD_NAMED_FOR_DIGEST``, which leaves the intrinsic out and
-    folds the rest as ``fold_named`` does.
+    function that it holds, has changed. ``digest`` cannot disable caching. If this function raises, ``digest`` computes
+    the weaker fingerprint instead. Code named after a digest is therefore still loaded after a change that the weaker
+    fingerprint does not hold.
 
     A dispatcher of NumPy, numba, numbox or the standard library that has no fingerprint, and an ``@intrinsic`` of one
     of them, does not raise if ``_named_value_text`` names it. ``numbox.utils.lowlevel.array_data_p``, which calls an
@@ -940,27 +999,71 @@ def _fingerprint_module_attrs(referenced: set[str], namespace: dict, seen: set[i
     is folded by the name that ``_named_value_text`` gives it, as ``helpers.op=ufunc(numpy.sin)``. ``helpers.op`` can
     hold ``numpy.sin`` in one process and ``numpy.cos`` in the next, and without the name both have the same text. In
     the same way, the function folds the name of a module that an attribute holds, which gives
-    ``helpers.lib=module(math)``. An attribute of a module in the value's own top-level package, such as ``numpy.add``
-    or ``numpy.strings.add``, is not folded. It is the same in every process, and folding it would make the text
-    depend on which submodules are loaded. A submodule that its own package holds, such as ``numpy.linalg`` or
-    ``numpy.strings``, is not folded either. A package holds a submodule only in a process that has loaded it, so
-    folding it would make the text depend on the loaded submodules as well. A module that holds itself is not folded
-    either, as the main script does after ``THIS = sys.modules[__name__]``. The function decides each of these cases
+    ``helpers.lib=module(math)``.
+
+    An attribute of a module in the value's own top-level package is the exception. ``numpy.add``, ``math.sqrt`` and
+    the submodule ``numpy.linalg`` are such attributes, and so is a module that holds itself, as the main script does
+    after ``THIS = sys.modules[__name__]``. A package holds such an attribute in the same way in every process, unless
+    a program assigns to the name, as in ``math.sin = math.cos``. numba compiles the value that the name holds when it
+    compiles the code. Whether the function folds such an attribute depends on how the code reads it. If the code
+    reads it directly on the module, as in ``math.sin(x)``, the attribute adds nothing only while it is the binding
+    that names its value, as ``math.sin`` is for ``builtin(math.sin)`` and ``numpy.linalg`` for
+    ``module(numpy.linalg)``. Otherwise the function folds the name of the value. ``np.abs`` therefore gives
+    ``np.abs=ufunc(numpy.absolute)`` in every process, and ``math.sin`` gives ``math.sin=builtin(math.cos)`` after
+    that assignment. If the walk reaches the attribute by its name alone, the function does not fold it in either
+    case. The code may use that name only on another object, and a submodule that holds such an attribute is loaded in
+    some processes and not in others, as ``numpy.strings`` is with its ``add``. The function therefore does not detect
+    such an assignment for code that reads the attribute after it has stored the module in a local variable, or on a
+    module that it takes as a default argument. The function decides whether a module belongs to the value's package
     from the names of the two modules. It reads the name of the main script as ``__main__`` in both, as
     :func:`~numbox.core.cache_key._main_script_name` gives it. A ``spawn`` worker imports the script as
     ``__mp_main__``, and it therefore folds what the program folds.
 
+    A value of the second kind has no name while its own module does not hold it under its own name. This is the case
+    after a program has exchanged two names, as in ``math.sin, math.cos = math.cos, math.sin``, and for a method of an
+    object that the user created. numba compiles a call of such a value by the value's identity, and the function has no
+    text that identifies it. If the code reads the value directly on a module, the function raises
+    ``_Unfingerprintable`` with ``fold_named=True`` and for an alias. A struct method, a formula or a derive then
+    compiles without a cache. ``@proxy``, ``cres`` and ``digest`` then compute the weaker fingerprint, which holds a
+    placeholder for the value. The placeholder holds the name of the value's type, so an alias and a digest change with
+    the exchange. If the walk reaches the value by its name alone, the function leaves it out.
+
     The third kind is a numba type or a NumPy dtype object, such as ``numba.float32`` or ``np.dtype("float32")``.
     numba compiles in the type that it stands for, and the function folds the text that ``_held_type_text`` gives it,
     as ``helpers.T=numbatype(...)``. A module of NumPy, numba, numbox or the standard library holds the same type
-    under a name in every process, so ``numba.float64`` read through ``numba`` is not folded. A numba type that
-    ``_process_stable`` rejects raises ``_Unfingerprintable``.
+    under a name in every process, unless a program assigns another type to the name. The function folds a type that
+    such a module holds only if the code reads the attribute directly on the module, as in ``numba.float64(x)``. A type
+    has no name of its own, so the function folds it there in every process, and not only after an assignment. A
+    numba type that ``_process_stable`` rejects raises ``_Unfingerprintable``.
 
-    The walk matches names and does not check which attributes the code reads. It folds an attribute of a walked
-    module whenever the function's code uses the attribute's name on any object. A function that calls
-    ``values.sum()`` while a module that it reads holds a function named ``sum`` folds that function too. The
-    fingerprint then changes with a function that the code never calls, and the code compiles without a cache if that
-    function has no fingerprint. Neither case loads stale code.
+    The walk matches names and does not check which attributes the code reads. It folds an attribute of a walked module
+    whenever the function's code uses the attribute's name on any object. A function that calls ``values.sum()`` while a
+    module that it reads holds a function named ``sum`` folds that function too. The fingerprint then changes with a
+    function that the code never calls, and the code compiles without a cache if that function has no fingerprint.
+    Neither case loads stale code. The walk matches the names of data in a module of NumPy, numba, numbox or the
+    standard library in the same way. numba compiles ``m.timezone`` into the code as a constant after the code has
+    stored ``time`` in a local variable, and ``time.timezone`` differs between two processes with another ``TZ``. The
+    cost is data under a name that the code uses only on another object. A function that reads ``sys.maxsize`` and the
+    ``flags`` of an array has ``sys.flags`` in its text, which then changes with the flags of the interpreter. The walk
+    has only the names in the code. It does not fold an attribute that the code reads with ``getattr`` or ``hasattr``,
+    as in ``getattr(time, "timezone")``, although numba compiles such a read as it compiles ``time.timezone``. numba
+    takes the name of such a read from a string among the constants, in a global, in a closure variable, in a default or
+    in an argument of a calling function. The names in the code therefore do not tell which attribute such a call reads.
+    The walk also does not fold an attribute that another function reads on a module that it takes as an argument, as
+    ``m.K`` in a function that is called as ``helper(config, x)``. numba compiles that read as it compiles
+    ``config.K``. The caller's code holds the module without the name, and the code of the other function holds the
+    name without the module.
+
+    From a module of NumPy, numba, numbox or the standard library, the walk enters another module only under a name that
+    the code uses as an attribute name, as ``linalg`` in ``np.linalg`` or ``config`` in ``m.config`` after
+    ``m = numba``. ``attribute_names`` holds those names, as :func:`_attribute_names` returns them, and with None every
+    referenced name counts as one. A package holds a submodule only in a process that has loaded it, and numba loads
+    some of its submodules when it first compiles a function. ``numba.np.linalg`` is one of them, and it holds NumPy as
+    ``np``. A function that reads ``numba.float64`` and ``np.linalg.norm`` loads ``np`` as a global and reads no
+    attribute of that name, so it cannot read ``numba.np``. A walk that followed the name ``np`` from ``numba`` would
+    fold ``numba.np.linalg.np`` only in a process that has compiled a function, so the text would depend on what the
+    process has run. The walk still follows a name that the code reads as an attribute of another object, so the text of
+    such a function can differ between two such processes. Its code is then cached once for each text.
 
     A module that has a module-level ``__getattr__`` (PEP 562) is the exception. ``paths`` holds the dotted paths that
     the code reads, as :func:`_attribute_paths` returns them. The walk folds only the attributes of such a module that
@@ -971,23 +1074,22 @@ def _fingerprint_module_attrs(referenced: set[str], namespace: dict, seen: set[i
     the cache must be cleared after that value changes.
 
     Some values have no text with ``fold_named`` either. These are a class that ``_is_supplied`` does not accept and
-    that is not an enum, such as a jitclass or a named tuple, and a function without a name, such as a method of an
-    object that the user created. Data without a fingerprint, such as a tuple that holds a numba type, has none either,
-    and neither has a value of any kind that this docstring does not name. numba compiles such a value into nopython
-    code that reads it. The function leaves such a value out, so a change of the value leaves the fingerprint unchanged.
-    A struct method, a formula or a derive that reads such a value through a module therefore keeps its cache, and its
-    cached code is loaded after the value has changed. A fingerprint also never holds the implementation of an
-    ``@overload``.
+    that is not an enum, such as a jitclass or a named tuple. Data without a fingerprint, such as a tuple that holds a
+    numba type, has none either, and neither has a value of any kind that this docstring does not name. numba compiles
+    such a value into nopython code that reads it. The function leaves such a value out, so a change of the value leaves
+    the fingerprint unchanged. A struct method, a formula or a derive that reads such a value through a module therefore
+    keeps its cache, and its cached code is loaded after the value has changed. A fingerprint also never holds the
+    implementation of an ``@overload``.
 
     The fingerprint for an alias, ``_FOLD_NAMED_FOR_ALIAS``, is the exception. ``@proxy`` and ``cres`` compare the
     values that two bodies with one alias read, so the function must not leave such a value out silently. It raises
     ``_Unfingerprintable`` for such a value if the code reads the attribute directly on the module, as in
     ``helpers.K(x)``. The caller then computes the weaker fingerprint, which records the value.
-    :func:`_direct_module_reads` finds these attributes from ``paths``. A module of NumPy, numba, numbox or the standard
-    library holds the same value in every process, so the function leaves out such a value that one of them holds. It
-    also leaves out such a value in two more cases. In the first, the code only uses the attribute's name on another
-    object. In the second, the code reads the attribute on a module that it reached in another way, for example through
-    a default argument or a local variable.
+    :func:`_direct_module_reads` finds these attributes from ``paths``. The rule also applies to a module of NumPy,
+    numba, numbox or the standard library, as for ``numba.typed.List`` or for a class that a program assigned to a name
+    of such a module. The function leaves out such a value in two cases. In the first, the code only uses the
+    attribute's name on another object. In the second, the code reads the attribute on a module that it reached in
+    another way, for example through a default argument or a local variable.
 
     For an alias, a jitclass that a module holds is not such a value. numba links each method of a jitclass into the
     code that calls it. For an alias, the function therefore folds the class as it folds a value of the first kind. It
@@ -1007,9 +1109,10 @@ def _fingerprint_module_attrs(referenced: set[str], namespace: dict, seen: set[i
     to that key (see ``numbox.core.cache_key``), so numba does not load for one body the code that it compiled for
     the other.
 
-    With ``opaque_text``, the function does not raise for a value without a fingerprint, and it does not leave out
-    data without one. It folds the text that ``opaque_text`` returns for such a value.
-    ``_fingerprint_function_best_effort`` passes a function that returns a placeholder for the value's type.
+    With ``opaque_text``, the function does not raise for a value without a fingerprint, and it does not leave out data
+    without one. It folds the text that ``opaque_text`` returns for such a value. ``_fingerprint_function_best_effort``
+    passes the function that computes the text of a global. That function walks a helper, a tuple, a list or an enum
+    without a text, and a dict whose keys it can put in order. It returns a placeholder for the type of any other value.
     """
     attrs: list[str] = []
     mods_seen: set[int] = set()
@@ -1019,24 +1122,46 @@ def _fingerprint_module_attrs(referenced: set[str], namespace: dict, seen: set[i
         if id(mod) in mods_seen:
             return
         mods_seen.add(id(mod))
+        _fold(prefix, mod, _read_attributes(mod, referenced, reads), reads.get(id(mod), ()))
+
+    def _fold(prefix: str, mod: ModuleType, held_attributes: list, direct: Collection[str]) -> None:
         mod_dict = getattr(mod, "__dict__", {})
         holder = _main_script_name(mod_dict["__name__"]) if "__name__" in mod_dict else None
-        direct = reads.get(id(mod), ())
-        needs_text = (fold_named == _FOLD_NAMED_FOR_ALIAS
-                      and not (type(holder) is str and _in_supplied_package(holder)))
+        in_library = type(holder) is str and _in_supplied_package(holder)
 
-        def _without_text(attr: str, value: Any) -> None:
+        def _adds_nothing(attr: str, value: Any, text: str) -> bool:
+            # A package holds its own functions, classes and submodules in the same way in every process. Such an
+            # attribute therefore adds nothing. A program can assign another value of the package to the attribute,
+            # as in math.sin = math.cos. The walk detects that only where the code reads the attribute directly on
+            # the module. Such an attribute adds nothing only while it is the binding that the text names, as
+            # math.sin is for builtin(math.sin). A submodule that the walk reaches by its name alone in a package of
+            # the user's own adds nothing either: the walk enters it and does not fold its name.
+            if not _is_held_by_its_own_package(holder, value):
+                return False
+            return attr not in direct or text.endswith(f"({holder}.{attr})")
+
+        def _without_text(attr: str, value: Any, in_every_mode: bool = False) -> None:
             # The walk has no text for the value. numba compiles the value into code that reads the attribute, so two
-            # functions that differ only in the value compile to different code. For an alias, the walk does not
-            # leave such a value out: @proxy and cres compare the values of two bodies that compute one alias. The
-            # walk detects that the code reads the attribute only if the code reads it directly on the module.
-            if needs_text and attr in direct:
-                if opaque_text is None:
+            # functions that differ only in the value compile to different code. The walk detects that the code reads
+            # the attribute only if the code reads it directly on the module. For an alias, the walk does not leave
+            # such a value out: @proxy and cres compare the values of two bodies that compute one alias. The walk
+            # leaves the value out in the other modes, unless the caller sets in_every_mode.
+            if attr in direct and (in_every_mode or fold_named == _FOLD_NAMED_FOR_ALIAS):
+                if opaque_text is not None:
+                    attrs.append(f"{prefix}.{attr}={opaque_text(value)}")
+                else:
                     raise _Unfingerprintable(f"{type(value).__name__} read as {prefix}.{attr}")
-                attrs.append(f"{prefix}.{attr}={opaque_text(value)}")
 
-        for attr, value in _read_attributes(mod, referenced, reads):
+        for attr, value in held_attributes:
             if isinstance(value, ModuleType):
+                if in_library and attr not in direct and attribute_names is not None and attr not in attribute_names:
+                    # A package of a library holds a submodule only in a process that has loaded it. numba loads some of
+                    # its submodules when it first compiles a function. numba.np.linalg is one of them, and it holds
+                    # NumPy as np. A function that reads numba.float64 and np.linalg.norm loads np as a global and reads
+                    # no attribute of that name. Such a function cannot read numba.np. The walk therefore follows a
+                    # library into another module only under a name that the code uses as an attribute name, as config
+                    # in m.config. It also follows a module that the code reads directly on the library.
+                    continue
                 # helpers.lib can hold math in one process and cmath in the next, and the walk of either module folds
                 # nothing for lib.sqrt. The walk therefore folds the name of the module, as the fingerprint does for a
                 # global that holds a module. It reads the name from the module's __dict__, as it reads every other
@@ -1044,7 +1169,7 @@ def _fingerprint_module_attrs(referenced: set[str], namespace: dict, seen: set[i
                 if fold_named:
                     held_dict = getattr(value, "__dict__", {})
                     held = _main_script_name(held_dict["__name__"]) if "__name__" in held_dict else None
-                    if type(held) is str and not _is_held_by_its_own_package(holder, held):
+                    if type(held) is str and not _adds_nothing(attr, held, f"module({held})"):
                         attrs.append(f"{prefix}.{attr}=module({held})")
                 _walk(f"{prefix}.{attr}", value)
                 continue
@@ -1053,8 +1178,12 @@ def _fingerprint_module_attrs(referenced: set[str], namespace: dict, seen: set[i
             if fold_named and (type(value) is np.ufunc or type(value) is BuiltinFunctionType or _is_supplied(value)):
                 named = _named_value_text(value)
                 if named is None:
-                    _without_text(attr, value)
-                elif not _is_held_by_its_own_package(holder, value):
+                    # numba compiles a call of such a value by the value's identity, and the walk has nothing else
+                    # that identifies it. A function of a library has no name after a program has exchanged two
+                    # names, as in math.sin, math.cos = math.cos, math.sin. The walk therefore does not leave out
+                    # such a value that the code reads directly, in any mode.
+                    _without_text(attr, value, in_every_mode=True)
+                elif not _adds_nothing(attr, value, named):
                     attrs.append(f"{prefix}.{attr}={named}")
                 continue
             if fold_named and (type(value) is FunctionType or isinstance(value, (
@@ -1073,18 +1202,17 @@ def _fingerprint_module_attrs(referenced: set[str], namespace: dict, seen: set[i
                         if opaque_text is not None:
                             attrs.append(f"{prefix}.{attr}={opaque_text(value)}")
                             continue
-                        if fold_named == _FOLD_NAMED_FOR_DIGEST and isinstance(value, _Intrinsic):
-                            continue
                         raise
-                    if _is_held_by_its_own_package(holder, value):
+                    if _adds_nothing(attr, value, canon):
                         continue
                 attrs.append(f"{prefix}.{attr}={canon}")
                 continue
             if fold_named and isinstance(value, (Type, np.dtype)):
                 # numba compiles in the type that such a value stands for. A module of NumPy, numba, numbox or the
-                # standard library holds the same type under a name in every process, so the walk folds only a type
-                # that another module holds.
-                if type(holder) is not str or not _in_supplied_package(holder):
+                # standard library holds the same type under a name in every process, unless a program assigns another
+                # type to the name. The walk therefore folds a type that such a module holds only if the code reads
+                # the attribute directly on the module.
+                if not in_library or attr in direct:
                     try:
                         attrs.append(f"{prefix}.{attr}={_held_type_text(value)}")
                     except _Unfingerprintable:
@@ -1113,11 +1241,15 @@ def _fingerprint_module_attrs(referenced: set[str], namespace: dict, seen: set[i
                 continue
             attrs.append(f"{prefix}.{attr}={canon}")
 
-    reads = _direct_module_reads(namespace, paths)
+    builtin_reads = builtin_reads or {}
+    reads = _direct_module_reads({**builtin_reads, **namespace}, paths)
     for name in sorted(namespace):
         val = namespace[name]
         if isinstance(val, ModuleType):
             _walk(name, val)
+    # numba reads each of these names on the builtins module, so each is an attribute that the code reads directly
+    # on that module. The prefix is not a Python name, so it cannot be the name of a variable that holds a module.
+    _fold("<builtins>", builtins, sorted(builtin_reads.items()), builtin_reads)
     return f";module_attrs=[{';'.join(sorted(attrs))}]" if attrs else ""
 
 
@@ -1165,15 +1297,16 @@ def _reachable_aliases(func: FunctionType) -> tuple[str, ...]:
     exchange their functions between two runs hold the same aliases in both. So does a global that holds a ``cres``
     function in one run and, in the next, a jitted function that calls the same ``cres`` function.
 
-    The walk starts at ``func`` and follows what numba treats as a constant. Those are the globals that the code
-    loads, the closure variables and the default arguments. Among those values, the walk follows the elements of a
-    tuple, list, set or dict and the attributes of a module that the code names. The walk enters the Python function
-    of each dispatcher and each plain function that it reaches, because numba links their code into the caller. It
-    also enters the functions that :func:`_compiled_functions` returns for each ``@vectorize``, ``@guvectorize`` or
-    ``@stencil`` function and for each jitclass that it reaches. It does not enter a function of NumPy, numba, numbox
-    or the standard library. It does not enter the body behind an alias either, because the caller does not hold
-    that body. It does not enter the implementation of an ``@overload`` or the definition of an ``@intrinsic``, so
-    the result holds no numbox function that the caller reaches only through one of them.
+    The walk starts at ``func`` and follows what numba treats as a constant. Those are the globals that the code loads,
+    the closure variables and the default arguments. numba reads a name that the function's globals lack on the
+    ``builtins`` module, so the walk reads such a name there as well. Among those values, the walk follows the elements
+    of a tuple, list, set or dict and the attributes of a module that the code names. The walk enters the Python
+    function of each dispatcher and each plain function that it reaches, because numba links their code into the caller.
+    It also enters the functions that :func:`_compiled_functions` returns for each ``@vectorize``, ``@guvectorize`` or
+    ``@stencil`` function and for each jitclass that it reaches. It does not enter a function of NumPy, numba, numbox or
+    the standard library. It does not enter the body behind an alias either, because the caller does not hold that body.
+    It does not enter the implementation of an ``@overload`` or the definition of an ``@intrinsic``, so the result holds
+    no numbox function that the caller reaches only through one of them.
 
     The walk looks into a module once for each function that reads through it. It takes the variables of the function
     in the order of their names. It looks into the modules that the variables hold before it looks into a module that
@@ -1183,6 +1316,8 @@ def _reachable_aliases(func: FunctionType) -> tuple[str, ...]:
     In a module, the walk matches the names in ``co_names``, as ``_fingerprint_module_attrs`` does, and does not
     check which attributes the code reads. The result can therefore hold an alias that the compiled code never calls.
     If such an alias changes, numbox discards an entry that was still right, and numba compiles the caller once more.
+    Unlike ``_fingerprint_module_attrs``, the walk also follows a name from a module of NumPy, numba, numbox or the
+    standard library into another module. A result that lacked an alias could leave a stale caller in the cache.
     A module that has a module-level ``__getattr__`` (PEP 562) is the exception. The walk reads only the attributes
     of such a module that the function's code reads directly on it, as in ``pkg.helper(x)``. It reads them as numba
     does when it compiles the code, so the ``__getattr__`` runs for an attribute that the module does not hold yet.
@@ -1207,8 +1342,9 @@ def _reachable_aliases(func: FunctionType) -> tuple[str, ...]:
         if function is not func and _defined_in_supplied_package(function):
             return
         code = function.__code__
-        variables = {name: function.__globals__[name]
-                     for name in _loaded_global_names(code) if name in function.__globals__}
+        loaded = _loaded_global_names(code)
+        variables = _read_through_builtins(function, loaded)
+        variables.update((name, function.__globals__[name]) for name in loaded if name in function.__globals__)
         defaults = function.__defaults__ or ()
         variables.update(zip(code.co_varnames[code.co_argcount - len(defaults):code.co_argcount], defaults))
         variables.update(function.__kwdefaults__ or {})
@@ -1302,7 +1438,9 @@ def _fingerprint_function(func: FunctionType, seen: set[int], fold_named: bool |
         modattr_ns.update(zip(code.co_varnames[code.co_argcount - len(defaults):code.co_argcount], defaults))
         modattr_ns.update(func.__kwdefaults__ or {})
     modattr_ns.update(closure_vals)
-    module_attrs = _fingerprint_module_attrs(referenced, modattr_ns, seen, fold_named, paths=_attribute_paths(code))
+    module_attrs = _fingerprint_module_attrs(referenced, modattr_ns, seen, fold_named, paths=_attribute_paths(code),
+                                             builtin_reads=_read_through_builtins(func, global_names),
+                                             attribute_names=_attribute_names(code))
     return (
         f"func({_module_name(func)}:{func.__qualname__};{_fingerprint_codeobj(code, seen)};"
         f"defaults={_canon_value(func.__defaults__ or (), seen, fold_named)};"
@@ -1365,6 +1503,11 @@ def _is_user_intrinsic(value: Any) -> bool:
     return not _defined_in_supplied_package(defn) and not getattr(value, "_numbox_proxy_template", False)
 
 
+# The weaker fingerprint enters a value of one of these types if the value has no text. It enters a dict only if it can
+# put the items of the dict in order.
+_ENTERED_CONTAINERS = (tuple, list, dict, enum.EnumMeta, enum.Enum)
+
+
 def _fingerprint_function_best_effort(func: FunctionType, opaque: Optional[list] = None,
                                       walked: Optional[dict] = None, fold_module_attrs: bool = False,
                                       for_alias: bool = False) -> str:
@@ -1378,43 +1521,64 @@ def _fingerprint_function_best_effort(func: FunctionType, opaque: Optional[list]
     that ``func`` reads, so a change to such an attribute does not change the result.
 
     With ``fold_module_attrs``, the function folds the module attributes that ``func`` reads in the same way as
-    ``_fingerprint_function`` folds them with ``fold_named``. A module attribute whose value has no fingerprint gets a
-    placeholder and is appended to ``opaque``, in the same way as a global without a fingerprint. For each value that
-    ``func`` reads, the function then first computes the value's text with ``fold_named``, and without it only if that
-    fails. A helper that ``func`` calls is therefore folded with the module attributes that the helper reads.
-    ``@proxy``, ``cres`` and ``digest`` pass ``fold_module_attrs``. ``make_structref`` and the work builder do not.
+    ``_fingerprint_function`` folds them with ``fold_named``. A module attribute whose value has no fingerprint gets the
+    text that a global without a fingerprint gets. For each value that ``func`` reads, the function computes the value's
+    text with ``fold_named``. A helper that ``func`` calls is therefore folded with the module attributes that the
+    helper reads. ``@proxy``, ``cres`` and ``digest`` pass ``fold_module_attrs``. ``make_structref`` and the work
+    builder do not.
 
-    With ``for_alias``, the function computes the text of each value with ``_FOLD_NAMED_FOR_ALIAS``. A value that
-    ``_identity_text`` describes, such as ``math.sin`` or ``numba.float64`` read by a bare name, then gets that text and
-    no placeholder, and it is not appended to ``opaque``. The same holds in the definition function of an ``@intrinsic``
-    of the user's and in each function that ``func`` calls. ``@proxy`` and ``cres`` pass ``for_alias``.
+    With ``fold_module_attrs``, a function that ``func`` calls and that has no text does not get one placeholder: the
+    function walks it as it walks ``func``. It also walks each element of a tuple or a list without a text. It walks the
+    value of each member of an enum class without a text, and the value of an enum member without a text. numba compiles
+    a function that calls a helper that a tuple or an enum holds. numba compiles no read of a list or a dict, but the
+    definition of an ``@intrinsic`` can take a function from either while numba compiles and compile it into the caller.
+    A value with a text keeps that text when the walk finds the value in a function or in one of these containers.
 
-    With ``for_alias``, two more rules hold, because ``@proxy`` and ``cres`` compare the values in ``opaque`` to
-    distinguish two bodies with one alias. The first rule is for a value for which the walk of the module attributes has
-    no text, such as a class of the user's own. If ``func`` reads the attribute directly on the module, as in
-    ``helpers.K(x)``, the value gets a placeholder and is appended to ``opaque``. Without ``for_alias`` such a value is
-    left out. The second rule is for a function that ``func`` calls and that has no text. Such a helper does not get
-    one placeholder: the function walks it as it walks ``func``. It also walks each element of a tuple without a text.
-    The text then holds every value in the helper that has a text, such as ``math.sin``. ``opaque`` holds the values in
-    the helper that have none. It does not hold a helper that is a jitted function, a ``@vectorize`` function or a
-    ``cres`` function. The text of such a helper also holds the options, the ``locals``, the signatures and the
-    pipeline class that the helper was declared with. Such a helper is appended to ``opaque`` only if it was declared
-    with a type or a pipeline without a text. numba compiles a call of a plain Python function through the
+    The function walks each key and each value of a dict without a text only if it can take the items in an order that
+    is the same in every process. It computes the text of each key without ``fold_named`` and takes the items in the
+    order of those texts. A dict gets one placeholder and is appended to ``opaque`` if a key has no such text or if two
+    keys have the same text. A dict whose keys are numba types is such a dict. A set and a frozen set without a text get
+    one placeholder each and are appended to ``opaque`` as well, because a set has no order that is the same in every
+    process.
+
+    ``walked`` is the record of one walk: of ``func``, of each function that the walk enters, and of the definition of
+    each ``@intrinsic`` of the user's. It maps the id of each value that the walk has entered to the number of the value
+    and to the value itself. The numbers follow the order in which the walk meets the values. The record holds the
+    value, so Python cannot give the id of the value to another object during the walk. The walk records each tuple,
+    list, dict, enum class and enum member that it enters. A container that the walk meets again, or that holds itself,
+    is folded as ``container-ref(<its number>)``. The walk therefore enters each container once, however many paths lead
+    to it. The function passes ``walked`` to itself when it enters a function, and no other caller passes it.
+
+    The text of a helper that the function walks holds every value in the helper that has a text, and ``opaque`` holds
+    the values in the helper that have none. ``opaque`` does not hold a helper that is a jitted function, a
+    ``@vectorize`` function or a ``cres`` function. The text of such a helper also holds the helper's options, and each
+    of the ``locals``, the signatures and the pipeline class of the helper that has a text. Such a helper is appended to
+    ``opaque`` only if one of the three has none. numba compiles a call of a plain Python function through the
     ``@overload`` that is registered for it. The text of such a helper holds the options of ``@register_jitable``, as
     :func:`_jitable_text` returns them. A plain function with an ``@overload`` of another kind is appended to
-    ``opaque``, because no text describes the implementation of the overload.
-    ``walked`` also maps the id of the Python function of each such helper to the order in which the walk met it. A
-    Python function that the walk meets again, or that reaches itself, has that number in place of its body.
+    ``opaque``, because no text describes the implementation of the overload. The walk records the Python function of
+    each such helper in ``walked``. A Python function that the walk meets again, or that reaches itself, has its number
+    in place of its body.
 
-    With ``for_alias``, a ``@guvectorize`` function, a ``@stencil`` function and a jitclass do not get one placeholder
-    either. The function walks each function that :func:`_compiled_functions` returns for the value, as it walks a
-    helper, so the text holds the code of the kernel or of each method and what that code reads. No text describes
-    how numba compiles the value itself, such as the layout of a ``@guvectorize`` function or the fields of a jitclass.
-    The value is therefore appended to ``opaque``, before the values that its functions read. ``walked`` maps the id of
-    the value to the order in which the walk met it, and a value that the walk meets again is folded as
-    ``gufunc-ref(<that number>)``, ``stencil-ref(<that number>)`` or ``jitclass-ref(<that number>)``. If
-    :func:`_compiled_functions` cannot find one of the functions, the value gets one placeholder, as without
-    ``for_alias``.
+    With ``fold_module_attrs``, a ``@guvectorize`` function, a ``@stencil`` function and a jitclass do not get one
+    placeholder either. The function walks each function that :func:`_compiled_functions` returns for the value, as it
+    walks a helper, so the text holds the code of the kernel or of each method and what that code reads. No text
+    describes how numba compiles the value itself, such as the layout of a ``@guvectorize`` function or the fields of a
+    jitclass. The value is therefore appended to ``opaque``, before the values that its functions read. The walk records
+    the value in ``walked``, and a value that the walk meets again is folded as ``gufunc-ref(<its number>)``,
+    ``stencil-ref(<its number>)`` or ``jitclass-ref(<its number>)``. If :func:`_compiled_functions` cannot find one of
+    the functions, the value gets one placeholder.
+
+    With ``for_alias``, the function computes the text of each value with ``_FOLD_NAMED_FOR_ALIAS``. A value that
+    ``_identity_text`` describes, such as ``math.sin`` or ``numba.float64`` read in a global, then gets that text and no
+    placeholder, and it is not appended to ``opaque``. The same holds in the definition function of an ``@intrinsic`` of
+    the user's and in each function that ``func`` calls. ``@proxy`` and ``cres`` pass ``for_alias``.
+
+    With ``for_alias``, one more rule holds, because ``@proxy`` and ``cres`` compare the values in ``opaque`` to
+    distinguish two bodies with one alias. The rule is for a value for which the walk of the module attributes has no
+    text, such as a class of the user's own. If ``func`` reads the attribute directly on the module, as in
+    ``helpers.K(x)``, the value gets a placeholder and is appended to ``opaque``. Without ``for_alias`` such a value is
+    left out.
 
     ``@proxy`` names a body without a fingerprint with this function, and ``digest`` hashes such a function with it.
     ``make_structref`` and the work builder use it too, but they compile such code without a cache. Two different
@@ -1429,19 +1593,24 @@ def _fingerprint_function_best_effort(func: FunctionType, opaque: Optional[list]
     reads, as it folds those of ``func``. The walk leaves out what a definition reads through an object, so the
     intrinsic itself is appended to ``opaque`` as well. An intrinsic of NumPy, numba, numbox or the standard library
     gets the placeholder, or its name with ``for_alias``, so the alias of a numbox binding that reads ``_call_lib_func``
-    does not depend on the code of that intrinsic. ``walked`` maps the id of each intrinsic of the user's that the walk
-    has met to the order in which the walk met it. An intrinsic that the walk meets again, or that reaches itself, is
-    folded as ``intrinsic-ref(<that number>)``. The walk therefore enters each definition once, and the text grows with
-    the number of intrinsics, not with the number of paths between them.
+    does not depend on the code of that intrinsic. The walk records each intrinsic of the user's in ``walked``. An
+    intrinsic that the walk meets again, or that reaches itself, is folded as ``intrinsic-ref(<its number>)``. The walk
+    therefore enters each definition once, and the text grows with the number of intrinsics, not with the number of
+    paths between them.
     """
     seen: set[int] = set()
     if walked is None:
         walked = {}
 
+    def _record(value: Any) -> None:
+        # walked holds the value beside its number. Python therefore cannot give the id of the value to another
+        # object while the walk runs.
+        walked[id(value)] = (len(walked), value)
+
     def _canon_user_intrinsic(value: Any) -> str:
         if id(value) in walked:
-            return f"intrinsic-ref({walked[id(value)]})"
-        walked[id(value)] = len(walked)
+            return f"intrinsic-ref({walked[id(value)][0]})"
+        _record(value)
         # The best-effort rules leave out what the definition reads through an object, as in cfg.K, and without
         # fold_module_attrs also what it reads through a module. Two intrinsics with one text can therefore compile
         # to different code. The intrinsic itself is appended to opaque as well, and _opaque_values_match
@@ -1461,19 +1630,27 @@ def _fingerprint_function_best_effort(func: FunctionType, opaque: Optional[list]
     def _canon(value: Any) -> str:
         if _is_user_intrinsic(value):
             return _canon_user_intrinsic(value)
-        # With fold_module_attrs, the text of a value is computed with fold_named first, and without it only if that
-        # fails. A helper that the function calls is therefore folded with the module attributes that the helper reads.
-        # For an alias, the text is computed with _FOLD_NAMED_FOR_ALIAS only, whether fold_module_attrs is set or not.
-        modes = (_FOLD_NAMED_FOR_ALIAS,) if for_alias else (True, False) if fold_module_attrs else (False,)
-        for fold_named in modes:
-            try:
-                return _canon_value(value, seen, fold_named) + _declared_types_best_effort(value)
-            except (_Unfingerprintable, RecursionError):
-                continue
-        if for_alias:
+        if isinstance(value, _ENTERED_CONTAINERS) and id(value) in walked:
+            # The walk has entered this container, because it found no text for it. The walk computes no text for the
+            # container again and folds the container's number.
+            return f"container-ref({walked[id(value)][0]})"
+        # The text of a value is computed in one mode: with _FOLD_NAMED_FOR_ALIAS for an alias, with fold_named with
+        # fold_module_attrs, and without fold_named otherwise. With fold_named, a helper that the function calls is
+        # folded with the module attributes that the helper reads. With fold_module_attrs, a value without a text in
+        # that mode is entered below. The value's text without fold_named is not used instead, because that text leaves
+        # out the functions and the types that a helper reads as module attributes. The entered text holds them.
+        first = _FOLD_NAMED_FOR_ALIAS if for_alias else bool(fold_module_attrs)
+        try:
+            return _canon_value(value, seen, first) + _declared_types_best_effort(value)
+        except (_Unfingerprintable, RecursionError):
+            pass
+        if fold_module_attrs:
             try:
                 entered = _canon_entered(value)
             except RecursionError:
+                # The walk of the value exceeded Python's recursion limit, so the value gets the placeholder of its
+                # type. walked keeps the values that the walk entered below this level. The walk folds a later meeting
+                # with one of them as a reference, and the text then holds no content for that value.
                 entered = None
             if entered is not None:
                 return entered
@@ -1482,14 +1659,26 @@ def _fingerprint_function_best_effort(func: FunctionType, opaque: Optional[list]
         return f"<opaque:{type(value).__name__}>"
 
     def _canon_entered(value: Any) -> Optional[str]:
-        # For an alias, a function or a tuple without a text does not get one placeholder. The walk enters it, as it
-        # enters func itself. The text then holds every value in it that has a text, and opaque holds only the values in
-        # it that have none. A helper that reads math.sin beside a class of the user's own therefore keeps math.sin in
-        # the alias. Two bodies whose jitted helpers are different objects with the same code and the same values match.
-        # A list is not entered, because numba compiles no function that reads a list in a global or a closure variable.
-        # _canon_linked enters a @guvectorize function, a @stencil function and a jitclass.
-        if isinstance(value, tuple):
-            return f"{_sequence_name(value)}[" + ",".join(_canon(v) for v in value) + "]"
+        # A function without a text does not get one placeholder. The walk enters it, as it enters func itself. The text
+        # then holds every value in it that has a text, and opaque holds only the values in it that have none. A helper
+        # that reads math.sin through a module beside a class of the user's own therefore keeps math.sin in the text.
+        # Two bodies whose jitted helpers are different objects with the same code and the same values match. The walk
+        # also enters a tuple, an enum class and an enum member, because numba compiles a function that calls a helper
+        # that one of them holds, as in OPS[0](x) or Op.ADD.value[0](x). It enters a list too, and a dict whose items
+        # _canon_dict can put in order, because the definition of an @intrinsic can take a function from either and
+        # compile it into the caller. _canon_value enters a set as well. The walk gives a set one placeholder, because a
+        # set has no order that is the same in every process. _canon_linked enters a @guvectorize function, a @stencil
+        # function and a jitclass.
+        if isinstance(value, dict):
+            return _canon_dict(value)
+        if isinstance(value, _ENTERED_CONTAINERS):
+            # walked records the container before the walk enters it. _canon folds a container that walked holds as a
+            # reference, so the walk enters each container once. It meets a container that holds itself again while it
+            # walks that container. A list that a program appended to itself holds itself. An enum class holds itself if
+            # a program assigns a value that holds the class to the _value_ of a member. Sixty tuples, each of which
+            # holds the one before it twice, have 2**60 paths to the first, and the walk enters each tuple once.
+            _record(value)
+            return _canon_container(value)
         if isinstance(value, (GUFunc, StencilFunc, JitClassType)):
             return _canon_linked(value)
         if isinstance(value, Dispatcher):
@@ -1511,9 +1700,9 @@ def _fingerprint_function_best_effort(func: FunctionType, opaque: Optional[list]
         # cases.
         met_before = id(helper) in walked
         if met_before:
-            body = f"ref({walked[id(helper)]})"
+            body = f"ref({walked[id(helper)][0]})"
         else:
-            walked[id(helper)] = len(walked)
+            _record(helper)
             body = _fingerprint_function_best_effort(helper, opaque, walked, True, for_alias)
         if kind == "function":
             # numba compiles a call of a plain function through the @overload that is registered for it. The text
@@ -1529,40 +1718,63 @@ def _fingerprint_function_best_effort(func: FunctionType, opaque: Optional[list]
         # of the cres function.
         compiled = getattr(value, "_numbox_dispatcher", None) if kind == "cresfunc" else value
         options = _canon(dict(getattr(compiled, "targetoptions", {}) or {}))
-        try:
-            declared = _declared_types_text(compiled)
-        except _Unfingerprintable:
+        declared, complete = _declared_types_with_a_text(compiled)
+        if not complete and opaque is not None:
             # The helper was declared with a type that names an object of the process by its address, or it
             # compiles with a pipeline that is not a class. No text describes either, so the helper itself is appended
-            # to opaque.
-            declared = ""
-            if opaque is not None:
-                opaque.append(value)
+            # to opaque. The text keeps the declarations that have a text.
+            opaque.append(value)
         return f"{kind}-besteffort({body};{options}{declared})"
+
+    def _canon_container(value: Any) -> str:
+        if isinstance(value, (tuple, list)):
+            return f"{_sequence_name(value)}[" + ",".join(_canon(v) for v in value) + "]"
+        if isinstance(value, enum.EnumMeta):
+            members = (f"{name}={_canon(member.value)}" for name, member in sorted(value.__members__.items()))
+            return f"enumclass({value.__qualname__};{','.join(members)})"
+        return f"enummember({type(value).__qualname__}.{value.name}={_canon(value.value)})"
+
+    def _canon_dict(value: dict) -> Optional[str]:
+        # Two dicts with the same items can differ in the order in which a program filled them, and a dict that a
+        # program fills from a set has another order in each process. The walk therefore enters a dict only if it can
+        # take the items in the order of the texts of their keys: each key has a text, and no two keys have the same
+        # text. The caller gives any other dict one placeholder, as it gives a set. The texts of the keys only decide
+        # the order. The walk computes them without fold_named, because more values have a text in that mode. A
+        # function that calls a function without a text through a module is one of them.
+        items = list(value.items())
+        try:
+            keys = [_canon_value(key, seen) for key, _ in items]
+        except _Unfingerprintable:
+            return None
+        if len(set(keys)) < len(keys):
+            return None
+        _record(value)
+        ordered = sorted(zip(keys, items), key=lambda pair: pair[0])
+        return "dict[" + ",".join(f"{_canon(key)}:{_canon(held)}" for _, (key, held) in ordered) + "]"
 
     def _canon_linked(value: Any) -> Optional[str]:
         # numba links the kernel of a @guvectorize or @stencil function, and each method of a jitclass, into the code
-        # that calls it. _compiled_functions returns these functions, and _reachable_aliases enters them too. For an
-        # alias, the walk enters each of them as it enters a helper, so the text holds their code and what they read.
-        # No text describes how numba compiles the value itself, such as the layout of a @guvectorize function, the
-        # options of a @stencil function or the fields of a jitclass. The value is therefore appended to opaque as
-        # well. A value that the walk meets again has the number of its first meeting in place of its functions. If
-        # numbox cannot find one of the functions, the value keeps the one placeholder of its type.
+        # that calls it. _compiled_functions returns these functions, and _reachable_aliases enters them too. The walk
+        # enters each of them as it enters a helper, so the text holds their code and what they read. No text describes
+        # how numba compiles the value itself, such as the layout of a @guvectorize function, the options of a @stencil
+        # function or the fields of a jitclass. The value is therefore appended to opaque as well. A value that the walk
+        # meets again has the number of its first meeting in place of its functions. If numbox cannot find one of the
+        # functions, the value keeps the one placeholder of its type.
         kind = "gufunc" if isinstance(value, GUFunc) else "stencil" if isinstance(value, StencilFunc) else "jitclass"
         if id(value) in walked:
-            return f"{kind}-ref({walked[id(value)]})"
+            return f"{kind}-ref({walked[id(value)][0]})"
         functions = _compiled_functions(value)
         if any(type(function) is not FunctionType for function in functions):
             return None
-        walked[id(value)] = len(walked)
+        _record(value)
         if opaque is not None:
             opaque.append(value)
         bodies = []
         for function in functions:
             if id(function) in walked:
-                bodies.append(f"ref({walked[id(function)]})")
+                bodies.append(f"ref({walked[id(function)][0]})")
             else:
-                walked[id(function)] = len(walked)
+                _record(function)
                 bodies.append(_fingerprint_function_best_effort(function, opaque, walked, True, for_alias))
         return f"{kind}-besteffort({','.join(bodies)})"
 
@@ -1591,16 +1803,17 @@ def _fingerprint_function_best_effort(func: FunctionType, opaque: Optional[list]
             continue
         cells.append(f"{name}={_canon(contents)}")
         closure_vals[name] = contents
+    global_names = _loaded_global_names(code)
     hashed_globals = [
         f"{name}={_canon(func.__globals__[name])}"
-        for name in sorted(_loaded_global_names(code))
+        for name in sorted(global_names)
         if name in func.__globals__
     ]
     module_attrs = ""
     if fold_module_attrs:
-        # The module attributes that the function reads are folded in the same way as _fingerprint_function folds
-        # them with fold_named. An attribute whose value has no fingerprint gets the text that _canon gives it, a
-        # placeholder, and the value is appended to opaque, in the same way as a global without a fingerprint.
+        # The module attributes that the function reads are folded in the same way as _fingerprint_function folds them
+        # with fold_named. An attribute whose value has no fingerprint gets the text that _canon gives it, in the same
+        # way as a global without a fingerprint.
         referenced = _referenced_global_names(code)
         namespace = {n: func.__globals__[n] for n in referenced if n in func.__globals__}
         defaults = func.__defaults__ or ()
@@ -1610,7 +1823,9 @@ def _fingerprint_function_best_effort(func: FunctionType, opaque: Optional[list]
         try:
             module_attrs = _fingerprint_module_attrs(referenced, namespace, seen,
                                                      _FOLD_NAMED_FOR_ALIAS if for_alias else True, _canon,
-                                                     _attribute_paths(code))
+                                                     _attribute_paths(code),
+                                                     _read_through_builtins(func, global_names),
+                                                     _attribute_names(code))
         except (_Unfingerprintable, RecursionError):
             module_attrs = ";module_attrs=<opaque>"
 

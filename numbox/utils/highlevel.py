@@ -24,7 +24,8 @@ from numbox.core.configurations import jit_options as jit_options_
 from numbox.core.proxy.proxy import _claim_jit_alias, _compile_body, _stable_cfunc_alias
 from numbox.utils.derive_wap import DeriveWAP
 from numbox.utils.fingerprint import (
-    _Unfingerprintable, _attribute_paths, _canon_value, _fingerprint_function, _fingerprint_function_best_effort,
+    _Unfingerprintable, _attribute_names, _attribute_paths, _canon_value, _fingerprint_function,
+    _fingerprint_function_best_effort,
     _fingerprint_module_attrs, _loaded_global_names, _referenced_global_names, _type_identity,
 )
 from numbox.utils.preprocessing import _anchored_or_uncached, _structref_anchor_path, bounded_stem
@@ -73,7 +74,8 @@ def _method_identity(method, user_ns) -> tuple[str, bool]:
         through_ns = {name: user_ns[name] for name in read if method.__globals__.get(name) is not user_ns[name]}
         try:
             ns_attrs = _fingerprint_module_attrs(_referenced_global_names(method.__code__), through_ns, set(), True,
-                                                 paths=_attribute_paths(method.__code__))
+                                                 paths=_attribute_paths(method.__code__),
+                                                 attribute_names=_attribute_names(method.__code__))
         except (_Unfingerprintable, RecursionError):
             ns_attrs = ";module_attrs=<opaque>"
             cacheable = False

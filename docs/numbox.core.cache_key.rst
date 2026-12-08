@@ -154,8 +154,9 @@ The fourth is the alias of the body of a ``@proxy`` function or of a ``cres`` fu
 callers reach the compiled code (:ref:`the proxy page <proxy_caching>` describes it). numba's key holds a function's
 bytecode and closure, and it leaves out a value that the function reads through a module, as in ``helpers.op(x)``. numba
 compiles that value into the function. Two functions with one source that differ only in such a value have the same key
-under numba, and the second would load the code that numba cached for the first. The alias holds the value, so each of
-the two has a cache entry of its own.
+under numba, and the second would load the code that numba cached for the first. The alias holds such a value in most
+cases, and each of the two then has a cache entry of its own. :ref:`The proxy page <proxy_shared_alias>` says which
+values the alias leaves out.
 
 The key of the wrapper that numbox generates around a ``@proxy`` function holds the name through which the wrapper calls
 the body. That name is the alias, except after :ref:`an alias collision <proxy_alias_collision>`. numba's key holds the
