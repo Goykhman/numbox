@@ -235,6 +235,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   function with a changed fingerprint changes, and numbox repairs its cached callers as the first entry under Changed
   describes. A struct method, a `compile_kernel` formula or a derive with a changed fingerprint is compiled once more. A
   SQLite aggregate, window or table-valued function whose callback has a changed fingerprint gets a new anchor.
+- A cached function kept its code after an edit to the sign or the payload of a NaN that it reads. A struct method, a
+  `compile_kernel` formula, a derive, a `digest` callback, a `@proxy` function and a `cres` function all had the defect.
+  numba compiles the bits of a NaN into the code. The fingerprint held a `float` and a `complex` by its `repr`, which
+  writes every NaN as `nan`. A function that read `X = float("nan")` therefore kept its code after an edit to `X =
+  -float("nan")`. The fingerprint now also holds the bits of a `float` or a `complex` with a NaN, unless every NaN in it
+  has the bits of `float("nan")`. `math.nan` and `numpy.nan` have those bits, so the fingerprint of a function that
+  reads one of them does not change. The fingerprint of a function changes with this release if the function reads a NaN
+  with other bits. A computation such as `float("inf") - float("inf")` returns such a NaN on x86-64, where its result
+  has the sign bit set. numbox handles a changed fingerprint as the entry above describes.
 - A cached `@proxy` function or `cres` function kept its alias and its cache entry after a change to a `@guvectorize`
   function, a `@stencil` function or a method of a jitclass that it calls. Such a change is an edit to the code of that
   function in another file, or a new value of a global that it reads, as in `K = math.cos` after `K = math.sin`. A later

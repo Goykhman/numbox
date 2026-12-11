@@ -632,13 +632,15 @@ that holds them when it computes the alias of a ``@proxy`` or ``cres`` function.
 reaches an enum class or an enum member, directly or through a function in the container. Two equal containers have the
 same description, whether they are one object or two.
 
-A fingerprint describes a number or a string by its ``repr``. It describes a member of an enum by the qualified name of
-its class, the name of the member and its ``value``. A member of an ``IntEnum``, an ``IntFlag`` or a ``StrEnum`` is also
-a number or a string, and its description holds that number or string as well. numba compiles a member of an ``IntEnum``
-by its ``value``, and a member of a ``StrEnum`` as the string that it is. The description does not use the ``repr`` of a
-member. A class decorated with ``enum.global_enum`` writes a member as its module and its name, without the value. The
-description does not identify the class of the member. Two members with the same name and the same values, in two
-classes with the same qualified name, have one description.
+A fingerprint describes a number or a string by its ``repr``. ``repr`` writes every NaN as ``nan``, and numba compiles
+the sign and the payload of a NaN into the code. The description of a ``float`` or a ``complex`` with a NaN therefore
+also holds its bits, unless every NaN in it has the bits of ``float("nan")``. A fingerprint describes a member of an
+enum by the qualified name of its class, the name of the member and its ``value``. A member of an ``IntEnum``, an
+``IntFlag`` or a ``StrEnum`` is also a number or a string, and its description holds that number or string as well.
+numba compiles a member of an ``IntEnum`` by its ``value``, and a member of a ``StrEnum`` as the string that it is. The
+description does not use the ``repr`` of a member. A class decorated with ``enum.global_enum`` writes a member as its
+module and its name, without the value. The description does not identify the class of the member. Two members with the
+same name and the same values, in two classes with the same qualified name, have one description.
 
 A fingerprint describes data. It does not describe the code of a class. numba can call a method of a class while it
 compiles a function that reads an instance of the class in a global. For example, it evaluates the condition ``X == 3``

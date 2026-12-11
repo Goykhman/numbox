@@ -32,6 +32,7 @@ import dis
 import enum
 import hashlib
 import os
+import struct
 import sys
 import sysconfig
 
@@ -284,6 +285,34 @@ def _sequence_name(value: Any) -> str:
     return type(value).__name__
 
 
+# The NaN that float("nan") returns has these bits. math.nan and numpy.nan have the same bits.
+_FLOAT_NAN_BITS = bytes.fromhex("7ff8000000000000")
+
+
+def _nan_bits(value: Any) -> str:
+    """Return the bits of a float or a complex as a part of its text, if it holds a NaN other than ``float("nan")``.
+
+    ``repr`` writes every NaN as ``nan``. A NaN has a sign and a payload, and numba compiles both into the code. The
+    text of a value that holds a NaN is therefore its ``repr`` and this part, which holds the eight bytes of a float
+    or the sixteen bytes of a complex. The part is empty for a value whose only NaNs have the bits of ``float("nan")``,
+    so the text of that NaN is ``nan``. It is also empty for a value without a NaN and for a value of any other type.
+
+    The function finds the type from ``type(value)``, not from the ``__class__`` that an instance reports. It reads the
+    value with the methods of the base type, so it runs no code of a class that inherits from ``float`` or ``complex``.
+    """
+    own = type(value)
+    if issubclass(own, float):
+        parts = (float.__float__(value),)
+    elif issubclass(own, complex):
+        parts = (complex.real.__get__(value), complex.imag.__get__(value))
+    else:
+        return ""
+    packed = [struct.pack(">d", part) for part in parts]
+    if any(part != part and bits != _FLOAT_NAN_BITS for part, bits in zip(parts, packed)):
+        return ";bits=" + b"".join(packed).hex()
+    return ""
+
+
 def _member_content(member: enum.Enum) -> str:
     """Return the part of the text of an enum member that holds the number or the string that the member is.
 
@@ -297,12 +326,12 @@ def _member_content(member: enum.Enum) -> str:
     The function does not use the ``repr`` of the member, because the class can replace it. A class with
     ``enum.global_enum``, for example, writes a member as its module and its name. The function calls ``hex`` for an
     int and the ``__repr__`` of the base type for any other value. Neither call runs code of the class, and ``hex``
-    has no limit on the length of an int.
+    has no limit on the length of an int. The part also holds the bits of a NaN, as ``_nan_bits`` describes.
     """
     own = type(member)
     for base in (int, float, complex, str, bytes):
         if issubclass(own, base):
-            content = hex(member) if base is int else base.__repr__(member)
+            content = hex(member) if base is int else base.__repr__(member) + _nan_bits(member)
             return f";{base.__name__}={content}"
     return ""
 
@@ -326,7 +355,8 @@ def _canon_value(value: Any, seen: set[int], fold_named: bool | str = False) -> 
     if isinstance(value, int) and value.bit_length() > _MAX_REPR_INT_BITS:
         return hex(value)
     if value is None or isinstance(value, (bool, int, float, complex, str, bytes)):
-        return repr(value)
+        # repr writes every NaN as nan, so the text of a float or a complex with a NaN also holds its bits.
+        return repr(value) + _nan_bits(value)
     if isinstance(value, np.generic):
         return f"npscalar({_dtype_key(value.dtype)};{value.tobytes().hex()})"
     if isinstance(value, np.ndarray):

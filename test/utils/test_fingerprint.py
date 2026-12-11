@@ -32,6 +32,7 @@ import heapq
 import importlib.util
 import math
 import random
+import struct
 import sys
 import textwrap
 import time
@@ -3196,6 +3197,107 @@ def test_the_text_of_an_enum_member_holds_what_numba_compiles_if_its_repr_does_n
         assert _canon_value(member, set(), fold_named) == expected
     for first, second in zip(texts_of_one, texts_of_two):
         assert first != second
+
+
+def _nan(negative, payload=0):
+    """Return a NaN with the sign and the payload that the arguments give."""
+    bits = 0x7FF8000000000000 | payload | (0x8000000000000000 if negative else 0)
+    return struct.unpack(">d", struct.pack(">Q", bits))[0]
+
+
+class _OwnFloat(float):
+    pass
+
+
+class _FloatThatConvertsToOne(float):
+    def __float__(self):
+        return 1.0
+
+
+class _ComplexWithOtherParts(complex):
+    real = imag = 1.0
+
+
+_ONE = struct.pack(">d", 1.0).hex()
+_VALUES_WITH_A_NAN = {
+    "a float": (lambda nan: nan, "{bits}"),
+    "a numpy.float64": (np.float64, "{bits}"),
+    "a complex with the NaN as its real part": (lambda nan: complex(nan, 1.0), "{bits}" + _ONE),
+    "a complex with the NaN as its imaginary part": (lambda nan: complex(1.0, nan), _ONE + "{bits}"),
+    "a numpy.complex128": (lambda nan: np.complex128(complex(1.0, nan)), _ONE + "{bits}"),
+    "an instance of a class that inherits from float": (_OwnFloat, "{bits}"),
+    "an instance of a class that replaces __float__": (_FloatThatConvertsToOne, "{bits}"),
+    "an instance of a class that replaces real and imag": (
+        lambda nan: _ComplexWithOtherParts(complex(nan, 1.0)), "{bits}" + _ONE),
+}
+
+
+@pytest.mark.parametrize("fold_named", [False, True, _FOLD_NAMED_FOR_ALIAS])
+@pytest.mark.parametrize("kind", sorted(_VALUES_WITH_A_NAN))
+def test_the_text_of_a_nan_holds_its_sign_and_its_payload(kind, fold_named):
+    """The fingerprint of a function changes with the sign or the payload of a NaN that the function reads.
+
+    ``repr`` writes every NaN as ``nan``, and numba compiles the bits of the NaN into the code. The text of a float
+    or a complex that holds a NaN is therefore its repr and its bits. The text of a value whose NaN has the bits of
+    ``float("nan")`` is the repr alone, so the rule does not change the fingerprint of a function that reads that
+    NaN. ``_canon_value`` reads the bits of an instance of a class that inherits from ``float`` or ``complex`` with
+    the methods of the base type. The function reads the value in a global and in a tuple.
+    """
+    build, bits = _VALUES_WITH_A_NAN[kind]
+    nan, negative, with_payload = build(_nan(False)), build(_nan(True)), build(_nan(False, 5))
+    assert repr(nan) == repr(negative) == repr(with_payload)
+    assert _canon_value(nan, set(), fold_named) == repr(nan)
+    assert _canon_value(negative, set(), fold_named) == repr(nan) + ";bits=" + bits.format(bits="fff8000000000000")
+    assert _canon_value(with_payload, set(), fold_named) == repr(nan) + ";bits=" + bits.format(bits="7ff8000000000005")
+
+    def texts(held):
+        readers = [_make("def f(x):\n    return x, HELD\n", HELD=value) for value in (held, (held, 1.0))]
+        return [_fingerprint_function(f, set(), fold_named) for f in readers]
+
+    for first, second, third in zip(texts(nan), texts(negative), texts(with_payload)):
+        assert len({first, second, third}) == 3
+
+
+def test_the_text_of_a_nan_is_computed_from_the_type_of_the_value_and_for_the_content_of_an_enum_member():
+    """A member of an enum that is a NaN has its bits in its text, and a value that only reports ``float`` has no bits.
+
+    The class of the member stores a ``value`` that is not the float that the member is, so only the part of the
+    text for that float can hold the bits. A ``complex`` whose two parts are the NaN of ``float("nan")`` and a value
+    without a NaN have the text of the repr. An instance of a class that inherits from ``str`` and reports the class
+    ``float`` or the class ``complex`` is neither. ``_canon_value`` writes it by its repr and does not read it as a
+    number.
+    """
+    def member(nan):
+        class Rate(float, enum.Enum):
+            def __new__(cls, content, stored):
+                made = float.__new__(cls, content)
+                made._value_ = stored
+                return made
+
+            A = (nan, 1)
+
+        return Rate.A
+
+    name = type(member(1.0)).__qualname__
+    assert _canon_value(member(_nan(False)), set()) == f"enummember({name}.A=1;float=nan)"
+    assert _canon_value(member(_nan(True)), set()) == f"enummember({name}.A=1;float=nan;bits=fff8000000000000)"
+
+    assert _canon_value(complex(_nan(False), _nan(False)), set()) == "(nan+nanj)"
+    assert _canon_value(complex(1.0, -0.0), set()) == "(1-0j)"
+    assert _canon_value(-0.0, set()) == "-0.0"
+    assert _canon_value(float("inf"), set()) == "inf"
+
+    def reports(reported):
+        class Reports(str):
+            @property
+            def __class__(self):
+                return reported
+
+        return Reports("ab")
+
+    for reported in (float, complex):
+        assert isinstance(reports(reported), reported)
+        assert _canon_value(reports(reported), set()) == "'ab'"
 
 
 @pytest.mark.parametrize("fold_named", [False, True, _FOLD_NAMED_FOR_ALIAS])
