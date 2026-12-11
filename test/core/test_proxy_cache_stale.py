@@ -2581,6 +2581,59 @@ def test_cached_bodies_that_differ_in_an_enum_class_keep_their_own_code(tmp_path
         assert fields["WARNINGS"] == "", f"on the {run} run, numbox warned\n{fields}"
 
 
+def test_cached_bodies_that_differ_in_an_enum_member_with_one_repr_keep_their_own_code(tmp_path):
+    """Two cached bodies with one source that read two enum members with one repr each run their own code.
+
+    The class of each member defines ``__repr__``, which returns the name of the member and not its value. numba
+    compiles the value of the member into each body, and its key for a body does not hold the global. The alias holds
+    the value of the member, and numbox adds the alias to the key. Both bodies would have one alias if the alias held
+    the repr of the member, and the second body would load the code that numba cached for the first.
+    """
+    probe = tmp_path / "enum_member_bodies.py"
+    probe.write_text(textwrap.dedent('''
+        """Two cached bodies that read one global, which holds another enum member at each decoration.
+
+        The decorator of a @proxy function must not be above line 8 of its file.
+        """
+        import enum
+        import warnings
+
+        from numba.core.types import float64
+
+        from numbox.core.proxy.proxy import proxy
+        from numbox.utils.highlevel import cres
+
+
+        class Named(enum.IntEnum):
+            def __repr__(self):
+                return self.name
+
+
+        def make(decorator):
+            @decorator
+            def body(x):
+                return x + MEMBER.value
+            return body
+
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            results = []
+            for decorator in (proxy(float64(float64), jit_options={"cache": True}), cres(float64(float64), cache=True)):
+                for value in (2, 3):
+                    MEMBER = Named("K", {"A": value}).A
+                    results.append(make(decorator)(0.5))
+        print("RESULTS", *results, flush=True)
+        print("WARNINGS", " | ".join(w.category.__name__ for w in caught))
+        print("DONE ok", flush=True)
+    ''').lstrip("\n"), encoding="utf-8")
+    env = _probe_env(tmp_path, "nbcache")
+    for run in ("cold", "warm"):
+        fields = _fields(_run_probe(probe, env))
+        assert fields["RESULTS"] == "2.5 3.5 2.5 3.5", f"on the {run} run, a body ran the code of the other\n{fields}"
+        assert fields["WARNINGS"] == "", f"on the {run} run, numbox warned\n{fields}"
+
+
 def _write_left_out_value_scenario(tmp_path):
     """Write a probe that decorates one cached body several times, each time with another class of the user's own.
 

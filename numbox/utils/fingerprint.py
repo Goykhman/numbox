@@ -284,13 +284,45 @@ def _sequence_name(value: Any) -> str:
     return type(value).__name__
 
 
+def _member_content(member: enum.Enum) -> str:
+    """Return the part of the text of an enum member that holds the number or the string that the member is.
+
+    A member of an ``IntEnum``, an ``IntFlag``, a ``StrEnum`` or another enum class that inherits from ``int``,
+    ``float``, ``complex``, ``str`` or ``bytes`` is also a value of that type. numba compiles a member of an ``IntEnum``
+    by its ``value``. It compiles a member of a ``StrEnum``, or of an enum class that inherits from ``float``, as the
+    string or the number that the member is. On Python 3.11 and later it does the same for a member of an ``IntFlag``.
+    A class can store a ``value`` in ``__new__`` that differs from that number or string, so the text of a member
+    holds both. The part is empty for a member of any other enum class.
+
+    The function does not use the ``repr`` of the member, because the class can replace it. A class with
+    ``enum.global_enum``, for example, writes a member as its module and its name. The function calls ``hex`` for an
+    int and the ``__repr__`` of the base type for any other value. Neither call runs code of the class, and ``hex``
+    has no limit on the length of an int.
+    """
+    own = type(member)
+    for base in (int, float, complex, str, bytes):
+        if issubclass(own, base):
+            content = hex(member) if base is int else base.__repr__(member)
+            return f";{base.__name__}={content}"
+    return ""
+
+
 def _canon_value(value: Any, seen: set[int], fold_named: bool | str = False) -> str:
     if fold_named == _FOLD_NAMED_FOR_ALIAS and isinstance(value, (enum.EnumMeta, enum.Enum)):
-        # The class is recorded here, before any text is returned: a later test returns the repr of a member that is
-        # also an int or a str.
+        # The class is recorded here, before any text is returned: the next test returns the text of a member that is
+        # also a number or a string.
         met = _ENUM_CLASSES_MET.get()
         if met is not None:
             met.append(value if isinstance(value, enum.EnumMeta) else type(value))
+    if isinstance(value, enum.Enum):
+        content = _member_content(value)
+        if content:
+            # A member that is also a number or a string. The tests for a number and for a string below would write it
+            # by its repr, or by hex alone if it is a long int. Its text has the form of the text of any other member,
+            # with the number or the string added. The name and the value are read as attributes of the member. A
+            # class can define either as a property, and an error that such a property raises is not caught.
+            member = f"{type(value).__qualname__}.{value.name}={_canon_value(value.value, seen, fold_named)}"
+            return f"enummember({member}{content})"
     if isinstance(value, int) and value.bit_length() > _MAX_REPR_INT_BITS:
         return hex(value)
     if value is None or isinstance(value, (bool, int, float, complex, str, bytes)):
@@ -323,7 +355,8 @@ def _canon_value(value: Any, seen: set[int], fold_named: bool | str = False) -> 
                            for name, member in sorted(value.__members__.items()))
         return f"enumclass({value.__qualname__};{members})"
     if isinstance(value, enum.Enum):
-        # A member of an enum. A member that is also an int or a str has the text of its repr, above.
+        # A member of an enum that is neither a number nor a string. A test above returns the text of any other
+        # member.
         return f"enummember({type(value).__qualname__}.{value.name}={_canon_value(value.value, seen, fold_named)})"
     if isinstance(value, ModuleType):
         # A spawn worker imports the main script as __mp_main__. The text names the script __main__ there too, so a
@@ -1859,7 +1892,7 @@ def _fingerprint_function_best_effort(func: FunctionType, opaque: Optional[list]
         if isinstance(value, enum.EnumMeta):
             members = (f"{name}={_canon(member.value)}" for name, member in sorted(value.__members__.items()))
             return f"enumclass({value.__qualname__};{','.join(members)})"
-        return f"enummember({type(value).__qualname__}.{value.name}={_canon(value.value)})"
+        return f"enummember({type(value).__qualname__}.{value.name}={_canon(value.value)}{_member_content(value)})"
 
     def _canon_dict(value: dict) -> Optional[str]:
         # Two dicts with the same items can differ in the order in which a program filled them, and a dict that a

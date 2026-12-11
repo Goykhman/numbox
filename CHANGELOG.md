@@ -220,6 +220,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   with such a fingerprint changes, and numbox repairs its cached callers as the first entry under Changed describes. A
   struct method, a `compile_kernel` formula or a derive with such a fingerprint is compiled once more, and a SQLite
   aggregate, window or table-valued function whose callback has such a fingerprint gets a new anchor.
+- A cached function kept its code after an edit to an enum member whose `repr` does not hold what numba compiles. A
+  struct method, a `compile_kernel` formula, a derive, a `digest` callback, a `@proxy` function and a `cres` function
+  all had the defect. The fingerprint held a member of an `IntEnum`, an `IntFlag` or a `StrEnum` by its `repr`. It did
+  the same for a member of any other enum class that inherits from a number or string type. A class decorated with
+  `enum.global_enum` writes a member as its module and its name. A class can also define a `__repr__` without the value.
+  An enum class can store a `value` in `__new__` that differs from the number or the string that the member is, and the
+  `repr` then holds only that `value`. The fingerprint now describes such a member as it describes a member of any other
+  enum: by the qualified name of its class, its name and its `value`. It also holds the number or the string that the
+  member is. The fingerprint of a function changes with this release if it held the `repr` of such a member. That is a
+  function with the member in a global, a default argument, a closure variable or a container. It is also a function
+  that reads the member through a module, as in `cfg.HIGH` or `cfg.Level.HIGH`. A function that reads the class in a
+  global and names the member there, as in `Level.HIGH.value`, keeps its fingerprint. The alias of a `@proxy` or `cres`
+  function with a changed fingerprint changes, and numbox repairs its cached callers as the first entry under Changed
+  describes. A struct method, a `compile_kernel` formula or a derive with a changed fingerprint is compiled once more. A
+  SQLite aggregate, window or table-valued function whose callback has a changed fingerprint gets a new anchor.
 - A cached `@proxy` function or `cres` function kept its alias and its cache entry after a change to a `@guvectorize`
   function, a `@stencil` function or a method of a jitclass that it calls. Such a change is an edit to the code of that
   function in another file, or a new value of a global that it reads, as in `K = math.cos` after `K = math.sin`. A later

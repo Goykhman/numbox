@@ -632,6 +632,24 @@ that holds them when it computes the alias of a ``@proxy`` or ``cres`` function.
 reaches an enum class or an enum member, directly or through a function in the container. Two equal containers have the
 same description, whether they are one object or two.
 
+A fingerprint describes a number or a string by its ``repr``. It describes a member of an enum by the qualified name of
+its class, the name of the member and its ``value``. A member of an ``IntEnum``, an ``IntFlag`` or a ``StrEnum`` is also
+a number or a string, and its description holds that number or string as well. numba compiles a member of an ``IntEnum``
+by its ``value``, and a member of a ``StrEnum`` as the string that it is. The description does not use the ``repr`` of a
+member. A class decorated with ``enum.global_enum`` writes a member as its module and its name, without the value. The
+description does not identify the class of the member. Two members with the same name and the same values, in two
+classes with the same qualified name, have one description.
+
+A fingerprint describes data. It does not describe the code of a class. numba can call a method of a class while it
+compiles a function that reads an instance of the class in a global. For example, it evaluates the condition ``X == 3``
+of a branch with the ``__eq__`` of the class of ``X``. An edit to a method of an enum class therefore does not change
+the fingerprint. Neither does an edit to a method of a class of your own that inherits from ``int``, ``float``,
+``complex`` or ``str``. An instance of such a class that is not an enum member is described by its ``repr``. Two such
+instances with one ``repr`` have one fingerprint, even if numba compiles two numbers for them. Delete the cache files of
+the code that reads such an instance after an edit that the ``repr`` does not show. numbox reads the ``name`` and the
+``value`` of an enum member to describe the member. A class can define either as a property. numbox does not catch an
+error that such a property raises: the call that needs the fingerprint raises it.
+
 An edit to any of these changes the fingerprint. Such edits include those that leave numba's own key unchanged: a new
 literal or default value, a renamed attribute or global, and a new value of a global. Renaming a local variable does not
 change the fingerprint if the variable is not a parameter, no nested function reads it, and the function is not declared

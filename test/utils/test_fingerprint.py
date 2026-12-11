@@ -3051,8 +3051,10 @@ def test_an_enum_class_has_the_text_of_the_names_and_values_of_its_members():
 
     numba compiles the value of a member into the code that names the member. Two classes with one name therefore
     have different texts if a member has another value, and the same text if only the order of the members differs.
-    A second name for a member is in the text, because the code can use either name. A member that is also an int
-    has the text of its repr. A class has no text if the value of a member has none.
+    A second name for a member is in the text, because the code can use either name. The text of a member that is
+    also an int holds that int as well, after the value. It holds the qualified name of the class, as the text of
+    any other member does. Two classes with one ``__name__`` that two other classes hold therefore have two texts.
+    ``_canon_value`` writes the value in the mode of the walk. A class has no text if the value of a member has none.
     """
     first = enum.Enum("Color", {"RED": 1, "GREEN": 2})
     reordered = enum.Enum("Color", {"GREEN": 2, "RED": 1})
@@ -3069,12 +3071,131 @@ def test_an_enum_class_has_the_text_of_the_names_and_values_of_its_members():
     assert _canon_value(changed.GREEN, set()) == "enummember(Color.GREEN=3)"
     level = enum.IntEnum("Level", {"LOW": 1})
     assert _canon_value(level, set()) == "enumclass(Level;LOW=1)"
-    assert _canon_value(level.LOW, set()) == repr(level.LOW)
+    assert _canon_value(level.LOW, set()) == "enummember(Level.LOW=1;int=0x1)"
+
+    class First:
+        class Scale(enum.IntEnum):
+            HIGH = 3
+
+    class Second:
+        class Scale(enum.IntEnum):
+            HIGH = 3
+
+    here = First.__qualname__[:-len("First")]
+    assert repr(First.Scale.HIGH) == repr(Second.Scale.HIGH)
+    assert _canon_value(First.Scale.HIGH, set()) == f"enummember({here}First.Scale.HIGH=3;int=0x3)"
+    assert _canon_value(Second.Scale.HIGH, set()) == f"enummember({here}Second.Scale.HIGH=3;int=0x3)"
+
+    class Coin(int, enum.Enum):
+        def __new__(cls, cents, label):
+            member = int.__new__(cls, cents)
+            member._value_ = (cents, label)
+            return member
+
+        DIME = (10, "dime")
+        SINE = (1, math.sin)
+        ODD = (5, object())
+
+    assert _canon_value(Coin.DIME, set()) == f"enummember({here}Coin.DIME=tuple[10,'dime'];int=0xa)"
+    with pytest.raises(_Unfingerprintable):
+        _canon_value(Coin.SINE, set())
+    assert _canon_value(Coin.SINE, set(), _FOLD_NAMED_FOR_ALIAS) == (
+        f"enummember({here}Coin.SINE=tuple[1,builtin(math.sin)];int=0x1)"
+    )
+    # The value of this member has no text in any mode. The weaker fingerprint enters the member, and the text that
+    # it writes also holds the int that the member is.
+    reader = _make("def f(x):\n    return x + HELD\n", HELD=Coin.ODD)
+    for for_alias in (False, True):
+        weaker = _fingerprint_function_best_effort(reader, [], fold_module_attrs=True, for_alias=for_alias)
+        assert f"HELD=enummember({here}Coin.ODD=tuple[5,<opaque:object>];int=0x5)" in weaker
+
+    class Perm(enum.IntFlag):
+        R = 4
+        W = 2
+
+    # The text of a value of a flag class that has no name holds None as the name.
+    assert _canon_value(Perm(0), set()) == f"enummember({here}Perm.None=0;int=0x0)"
 
     odd = enum.Enum("Odd", {"A": object()})
     for value in (odd, odd.A):
         with pytest.raises(_Unfingerprintable):
             _canon_value(value, set())
+
+
+_STORES_ANOTHER_VALUE = (
+    "    def __new__(cls, content, stored):\n        member = {base}.__new__(cls, content)\n"
+    "        member._value_ = stored\n        return member\n\n"
+)
+_NAME_AS_REPR = "\n    def __repr__(self):\n        return self.name\n"
+_ENUMS_WHOSE_REPR_LEAVES_OUT_WHAT_NUMBA_COMPILES = {
+    "an IntEnum that defines __repr__": "class K(enum.IntEnum):\n    A = {number}\n" + _NAME_AS_REPR,
+    "an IntFlag that defines __repr__": "class K(enum.IntFlag):\n    A = {number}\n" + _NAME_AS_REPR,
+    "an enum with str that defines __repr__": "class K(str, enum.Enum):\n    A = 'a' * {number}\n" + _NAME_AS_REPR,
+    "an enum with float that defines __repr__": "class K(float, enum.Enum):\n    A = {number}.5\n" + _NAME_AS_REPR,
+    "an enum with complex that defines __repr__":
+        "class K(complex, enum.Enum):\n    A = {number} + 2j\n" + _NAME_AS_REPR,
+    "an enum with bytes that defines __repr__": "class K(bytes, enum.Enum):\n    A = b'a' * {number}\n" + _NAME_AS_REPR,
+    "an IntEnum with global_enum": "@enum.global_enum\nclass K(enum.IntEnum):\n    A = {number}\n",
+    "an IntFlag with global_enum": "@enum.global_enum\nclass K(enum.IntFlag):\n    A = {number}\n",
+    "a StrEnum with global_enum": "@enum.global_enum\nclass K(enum.StrEnum):\n    A = 'a' * {number}\n",
+    "an enum with float that stores another value":
+        "class K(float, enum.Enum):\n" + _STORES_ANOTHER_VALUE.format(base="float") + "    A = ({number}.5, 0.25)\n",
+    "an enum with str that stores another value":
+        "class K(str, enum.Enum):\n" + _STORES_ANOTHER_VALUE.format(base="str") + "    A = ('a' * {number}, 's')\n",
+    "an IntEnum that stores another value and defines __repr__":
+        "class K(enum.IntEnum):\n" + _STORES_ANOTHER_VALUE.format(base="int") + "    A = (7, {number})\n"
+        + _NAME_AS_REPR,
+    "an IntEnum of more than 2048 bits that stores another value and defines __repr__":
+        "class K(enum.IntEnum):\n" + _STORES_ANOTHER_VALUE.format(base="int") + "    A = (1 << 3000, {number})\n"
+        + _NAME_AS_REPR,
+    "an IntEnum whose value is a property":
+        "class K(enum.IntEnum):\n    A = 7\n\n    @property\n    def value(self):\n        return {number}\n",
+}
+
+
+@pytest.mark.parametrize("fold_named", [False, True, _FOLD_NAMED_FOR_ALIAS])
+@pytest.mark.parametrize("kind", sorted(_ENUMS_WHOSE_REPR_LEAVES_OUT_WHAT_NUMBA_COMPILES))
+def test_the_text_of_an_enum_member_holds_what_numba_compiles_if_its_repr_does_not(monkeypatch, kind, fold_named):
+    """The fingerprint of a function changes with an enum member whose repr does not hold what numba compiles.
+
+    numba compiles a member of an ``IntEnum`` by the value of the member. It compiles a member of a ``StrEnum`` or of
+    an enum with ``float`` as the str or the float that the member is. On Python 3.11 and later it compiles a member
+    of an ``IntFlag`` as the int that the member is. The repr of such a member is the module and the name of the
+    member if the class has ``enum.global_enum``, and what ``__repr__`` returns if the class defines one. A class can
+    also store a value in ``__new__`` that differs from the number or the string that the member is, and the repr
+    then holds only that value. The text of the member therefore holds the value and the number or the string, each
+    written without the repr of the member. It holds an int by ``hex``, which also writes an int of more than 2048
+    bits. It holds the value that the ``value`` attribute returns, which is what numba reads. The function reads the
+    member in a global, in a default, in a tuple and as a module attribute.
+    """
+    if "global_enum" in kind and not hasattr(enum, "global_enum"):
+        pytest.skip("enum.global_enum and enum.StrEnum are new in Python 3.11")
+
+    def member_and_texts(number):
+        module = types.ModuleType("enum_member_probe")
+        monkeypatch.setitem(sys.modules, "enum_member_probe", module)
+        source = "import enum\n\n\n" + _ENUMS_WHOSE_REPR_LEAVES_OUT_WHAT_NUMBA_COMPILES[kind].format(number=number)
+        exec(source, module.__dict__)  # nosec B102 - a test compiling a fixed snippet
+        member = module.K.A
+        helpers = types.ModuleType("helpers")
+        helpers.MEMBER = member
+        readers = [
+            _make("def f(x):\n    return x, MEMBER\n", MEMBER=member),
+            _make("def f(x, member=MEMBER):\n    return x, member\n", MEMBER=member),
+            _make("def f(x):\n    return x, HELD[0]\n", HELD=(member, 1.0)),
+            _make("def f(x):\n    return x, helpers.MEMBER\n", helpers=helpers),
+        ]
+        return member, [_fingerprint_function(f, set(), fold_named) for f in readers]
+
+    (one, texts_of_one), (two, texts_of_two) = member_and_texts(1), member_and_texts(2)
+    assert repr(one) == repr(two), "the repr holds what numba compiles, so the case tests nothing"
+    base = next(base for base in (int, float, complex, str, bytes) if isinstance(one, base))
+    for member in (one, two):
+        content = hex(member) if base is int else base.__repr__(member)
+        expected = f"enummember(K.A={member.value!r};{base.__name__}={content})"
+        assert _canon_value(member, set(), fold_named) == expected
+    for first, second in zip(texts_of_one, texts_of_two):
+        assert first != second
 
 
 @pytest.mark.parametrize("fold_named", [False, True, _FOLD_NAMED_FOR_ALIAS])
