@@ -331,6 +331,16 @@ bodies compile to the same code. numbox compares the bodies of one process only.
 the other class, a cached body keeps the code of the earlier run. Delete the cache files of the function after such a
 change.
 
+The alias holds the dtype, the shape, the strides and a hash of the values of a NumPy array, and it holds no address.
+numba writes the values of an array that a function reads in a global into the code if the array is C- or
+Fortran-contiguous and has at most 10**6 bytes. A function that reads any other array holds the address of the array,
+and it reads the values that the array holds when it runs. numbox therefore compares such arrays between two bodies with
+one alias, as it compares enum classes. Two bodies are a collision if they differ only in which of two such arrays a
+variable holds and the two arrays have the same description. That holds also where numba compiles the same code for both
+bodies, as it does for two bodies that read only the shape of the array. A module reload creates the arrays of the
+module again, and a function that creates such an array creates one at each call. A body that reads such an array is
+therefore also a collision when it is registered again.
+
 numba's cache key for a body holds the body's bytecode and a pickle of the values in its closure, and numbox adds the
 alias. Two cached bodies with one alias therefore have one key if they differ only in a value that a global or a module
 attribute holds. numbox compiles the second such body of a process without numba's cache, because numba would otherwise
@@ -453,8 +463,9 @@ only in that process. Two functions compute one alias in four cases:
 - a function that builds proxied functions is called twice with equal arguments;
 - one function is decorated twice with the same signature and options;
 - two bodies differ only in a value that the alias leaves out or does not identify. Examples are a named tuple class
-  of your own, the fields of a jitclass, an enum class with the same name and the same members as another, and a value
-  that is not the same in every process. `If numbox warns of an alias collision`_ describes the last two.
+  of your own, the fields of a jitclass, an enum class with the same name and the same members as another, an array
+  whose address numba compiles, and a value that is not the same in every process. `If numbox warns of an alias
+  collision`_ describes the last three.
 
 In a process where two functions share an alias, numbox does not load a cached caller that holds either function as a
 module-level constant. Another process may create the two functions in the other order, so the alias does not identify

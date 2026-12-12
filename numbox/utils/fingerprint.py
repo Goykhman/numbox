@@ -185,6 +185,13 @@ _MAX_REPR_INT_BITS = 2048
 # that is registered twice as two bodies. A text that _container_text takes from its record adds no class to the list.
 # _container_text therefore does not record a container in which the walk met an enum class, and the list holds the
 # classes of such a container once for each place that holds it.
+#
+# The list also holds each array whose address numba compiles (see _read_by_address). The text of an array holds the
+# values of the array and no address, so two such arrays with equal values have one text. Two bodies that differ only
+# in which of the two arrays a variable holds then have one alias, and each body reads the array that it holds.
+# _canon_value appends such an array as it appends an enum class, and everything above holds for the array too. numba
+# compiles the same code for two bodies that read only the shape of two such arrays. The walk cannot distinguish the
+# two cases, so numbox reports such a pair of bodies too.
 _ENUM_CLASSES_MET: contextvars.ContextVar = contextvars.ContextVar("numbox_enum_classes_met", default=None)
 
 
@@ -248,7 +255,8 @@ def _container_text(value: Any, seen: set[int], fold_named: bool | str) -> str:
     class can be in the container, in a container inside it, or among the values that a function inside it reads. The
     walk appends each such class to a list, and numbox compares the lists of two bodies with one alias pair by pair
     (see ``_ENUM_CLASSES_MET``). A text from the record would add no class for its place. The walk therefore computes
-    such a container once for each place that holds it.
+    such a container once for each place that holds it. The walk for an alias appends an array whose address numba
+    compiles to the same list, so the function does not record a container in which the walk met such an array either.
     """
     if not isinstance(seen, _Path):
         seen = _Path(seen)
@@ -357,6 +365,25 @@ def _strides_text(array: np.ndarray) -> str:
     return f";strides={array.strides}"
 
 
+# numba writes the values of an array that a function reads in a global into the code if the array is C- or
+# Fortran-contiguous and has at most this many bytes. The number is size_limit in BaseContext.make_constant_array, in
+# numba/core/base.py.
+_FROZEN_ARRAY_BYTES = 10**6
+
+
+def _read_by_address(array: np.ndarray) -> bool:
+    """Return whether numba compiles the address of ``array`` into a function that reads the array in a global.
+
+    numba writes the values of an array into the code if the array is C- or Fortran-contiguous and has at most
+    ``_FROZEN_ARRAY_BYTES`` bytes. A function that reads any other array holds the address of the array, and it reads
+    the values that the array holds when the function runs. The text of an array holds no address, because a
+    fingerprint must be the same in every process. numba does not cache a function that holds such an address. Two
+    functions of one process that read two such arrays with equal values have one text and are two functions, so
+    numbox compares such arrays between two bodies with one alias (see ``_ENUM_CLASSES_MET``).
+    """
+    return array.nbytes > _FROZEN_ARRAY_BYTES or not (array.flags.c_contiguous or array.flags.f_contiguous)
+
+
 def _canon_value(value: Any, seen: set[int], fold_named: bool | str = False) -> str:
     if fold_named == _FOLD_NAMED_FOR_ALIAS and isinstance(value, (enum.EnumMeta, enum.Enum)):
         # The class is recorded here, before any text is returned: the next test returns the text of a member that is
@@ -388,6 +415,12 @@ def _canon_value(value: Any, seen: set[int], fold_named: bool | str = False) -> 
             raw = hashlib.sha256(data.tobytes()).hexdigest()
         except (ValueError, TypeError) as e:
             raise _Unfingerprintable(f"unhashable ndarray {value.dtype.str}") from e
+        if fold_named == _FOLD_NAMED_FOR_ALIAS and _read_by_address(value):
+            # The text below holds no address, so the array is recorded for the comparison of two bodies with one
+            # alias, as an enum class is.
+            met = _ENUM_CLASSES_MET.get()
+            if met is not None:
+                met.append(value)
         return f"ndarray({_dtype_key(data.dtype)};{value.shape};{raw}{_strides_text(value)})"
     if isinstance(value, np.dtype):
         # A dtype object, as DT in np.zeros(n, dtype=DT). numba compiles in the type that it stands for, and _dtype_key
@@ -1669,7 +1702,8 @@ def _opaque_values_match(old: Sequence[Any], new: Sequence[Any]) -> bool:
     these values, so equal values mean one body, and different values mean two bodies that the fingerprint cannot
     separate. Two values match if they are the same object, if they compare equal, or, for two ctypes function
     pointers, if they hold the same address and have the same call shape. Two enum classes match only if they are one
-    class. The comparison has to hold only within one process, so unlike the fingerprint it may compare addresses.
+    class, and an array matches only itself. The comparison has to hold only within one process, so unlike the
+    fingerprint it may compare addresses.
     """
     if len(old) != len(new):
         return False
@@ -1678,6 +1712,11 @@ def _opaque_values_match(old: Sequence[Any], new: Sequence[Any]) -> bool:
         # factory called twice captures the same object. Equality is tried next, for values that define it.
         if a is b:
             continue
+        if isinstance(a, np.ndarray) or isinstance(b, np.ndarray):
+            # numba can compile the address of an array, and two arrays with equal values are then two values. The
+            # equality below would treat two equal arrays of one element as one value. It would also treat an array
+            # and a value whose __eq__ returns True as one value.
+            return False
         # A ctypes function pointer defines no equality beyond identity, so the address that it holds is compared
         # together with its call shape. The address alone does not identify the body: one symbol reached through two
         # prototypes describes two calls that numba types and lowers differently. If the two pointers were taken as one

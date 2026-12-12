@@ -136,6 +136,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the members of the class, and does not identify the class. For two classes with the same name and the same members,
   numbox compares the classes that two functions of one process read, as it compares the values that the alias leaves
   out.
+- A jitted caller of a `@proxy` function read the array of another `@proxy` function if the two bodies had one source
+  and read two arrays with equal values whose addresses numba compiles. numba writes the values of an array that a
+  function reads in a global into the code if the array is C- or Fortran-contiguous and has at most 10**6 bytes. A
+  function that reads any other array holds the address of the array, and it reads the values that the array holds when
+  it runs. The alias holds the values of an array and no address. Both bodies therefore computed one alias, and numbox
+  pointed the alias at the body that was decorated last. numbox now compares such arrays between two bodies of one
+  process, as it compares enum classes, and registers the second body under a name of its own, with an
+  `AliasCollisionWarning`. A body that is registered again with the same array keeps its alias. A module reload creates
+  the arrays of the module again, so a body that reads such an array now causes the warning when its module is reloaded.
+  A `cres` function did not have the defect, because each `cres` function is registered under a name of its own.
 - Two cached `@proxy` functions or `cres` functions shared one alias and one cache entry if they differed only in a
   value that they read by a bare name and that numba compiles by its identity. Such a value is a builtin function, a
   ufunc, a numba type, or a function or a class of NumPy, numba, numbox or the standard library. An example is a body
@@ -213,13 +223,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   reads, and an enum class together with the values of its members. A tuple that holds one function twice, where that
   function reads the next such tuple, therefore still doubles the time with each level. numbox also still computes the
   content of some containers once for each path to them when it computes the alias of a `@proxy` function or of a `cres`
-  function. These are the containers from which it reaches an enum class or an enum member, directly or through a
-  function in the container. A fingerprint changes with this release if it holds a tuple, a list, a set or a dict whose
-  content is longer than 72 characters. Such a container can be a tuple of constants in the code of the function, the
-  tuple of its default values or a value that it reads by name. The alias of a `@proxy` function or of a `cres` function
-  with such a fingerprint changes, and numbox repairs its cached callers as the first entry under Changed describes. A
-  struct method, a `compile_kernel` formula or a derive with such a fingerprint is compiled once more, and a SQLite
-  aggregate, window or table-valued function whose callback has such a fingerprint gets a new anchor.
+  function. These are the containers from which it reaches an enum class, an enum member or an array whose address numba
+  compiles, directly or through a function in the container. A fingerprint changes with this release if it holds a
+  tuple, a list, a set or a dict whose content is longer than 72 characters. Such a container can be a tuple of
+  constants in the code of the function, the tuple of its default values or a value that it reads by name. The alias of
+  a `@proxy` function or of a `cres` function with such a fingerprint changes, and numbox repairs its cached callers as
+  the first entry under Changed describes. A struct method, a `compile_kernel` formula or a derive with such a
+  fingerprint is compiled once more, and a SQLite aggregate, window or table-valued function whose callback has such a
+  fingerprint gets a new anchor.
 - A cached function kept its code after an edit to an enum member whose `repr` does not hold what numba compiles. A
   struct method, a `compile_kernel` formula, a derive, a `digest` callback, a `@proxy` function and a `cres` function
   all had the defect. The fingerprint held a member of an `IntEnum`, an `IntFlag` or a `StrEnum` by its `repr`. It did

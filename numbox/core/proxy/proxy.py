@@ -80,7 +80,8 @@ def _body_fingerprint(func, opaque=None):
     the same one. If ``opaque`` is a list, each value that has a placeholder and each such intrinsic is appended to it.
     Each ``@guvectorize`` function, ``@stencil`` function and jitclass is appended to it as well, because no text
     describes how numba compiles the value itself. Each enum class that the walk meets is appended to it after those
-    values, because two enum classes with one qualified name and the same members have one text.
+    values, because two enum classes with one qualified name and the same members have one text. Each array whose
+    address numba compiles is appended with the classes, because the text of an array holds no address.
     :func:`_publish_cfunc_alias` compares the values in ``opaque`` to distinguish a second body from the same body
     registered twice.
     """
@@ -96,7 +97,8 @@ def _body_fingerprint(func, opaque=None):
     # An enum class has a text, which holds its name and its members and does not identify the class. Both walkers
     # therefore record each enum class that they meet in _ENUM_CLASSES_MET, and the classes are appended to opaque
     # after the walk. After a strict walk that raised, the list holds the classes of both walks. The comparison needs
-    # only that the list holds the same classes at each registration of one body, and it does.
+    # only that the list holds the same classes at each registration of one body, and it does. The walkers record an
+    # array whose address numba compiles in the same list, and the same holds for it.
     met = []
     token = _ENUM_CLASSES_MET.set(met)
     try:
@@ -334,9 +336,9 @@ def _publish_cfunc_alias(alias, address, opaque):
 
 
 # _CACHED_BODIES maps the result of _cache_slot for a body that this process compiled with numba's cache to the witness
-# of that body. The witness holds the values that the alias leaves out and the enum classes that the body reads, as in
-# _PUBLISHED_ALIASES. The value is None once a body with another witness had the same result. Only a body with such a
-# value or such a class has an item.
+# of that body. The witness holds the values that the alias leaves out, the enum classes that the body reads and the
+# arrays whose address numba compiles, as in _PUBLISHED_ALIASES. The value is None once a body with another witness
+# had the same result. Only a body with such a value, such a class or such an array has an item.
 _CACHED_BODIES = {}
 
 
@@ -377,6 +379,9 @@ def _compile_body(func, sig, jit_options, alias, opaque):
     and the members. Two bodies that differ only in such a value have one alias. If the value is in the closure of
     each, numba's key separates their cache entries. If it is a global or a module attribute, the two bodies have one
     cache entry, as :func:`_cache_slot` determines, and the second would load the code that numba cached for the first.
+    ``opaque`` also holds each array whose address numba compiles. numba caches a body that reads such an array only if
+    the code of the body holds no address. The function treats two bodies that read two such arrays like two bodies
+    that differ in any other value of ``opaque``.
 
     If another body of this process had the cache entry of ``func`` with other values, the function compiles ``func``
     without the cache. It also empties the cache index of ``func``, which removes the entry. A later process can

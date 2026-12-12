@@ -48,9 +48,10 @@ from numba.extending import intrinsic
 
 from numbox.utils import clock, fingerprint, lowlevel
 from numbox.utils.fingerprint import (
-    _ABSENT_ALIASES, _FOLD_NAMED_FOR_ALIAS, _MAX_REPR_INT_BITS, _Path, _Unfingerprintable, _canon_value,
-    _fingerprint_function, _fingerprint_function_best_effort, _fingerprint_module_attrs, _identity_text,
-    _loaded_global_names, _named_value_text, _opaque_values_match, _read_through_builtins, _referenced_global_names,
+    _ABSENT_ALIASES, _FOLD_NAMED_FOR_ALIAS, _FROZEN_ARRAY_BYTES, _MAX_REPR_INT_BITS, _Path, _Unfingerprintable,
+    _canon_value, _fingerprint_function, _fingerprint_function_best_effort, _fingerprint_module_attrs, _identity_text,
+    _loaded_global_names, _named_value_text, _opaque_values_match, _read_by_address, _read_through_builtins,
+    _referenced_global_names,
 )
 from test.auxiliary_utils import open_libm
 
@@ -3356,6 +3357,95 @@ def test_the_text_of_an_array_with_the_strides_of_c_order_holds_no_strides(dtype
     assert wide.shape == narrow.shape == (2, 0)
     assert wide.strides != narrow.strides
     assert _canon_value(wide, set()) != _canon_value(narrow, set())
+
+
+_ARRAYS_READ_BY_ADDRESS = {
+    "an array above the limit": lambda: np.zeros(_FROZEN_ARRAY_BYTES // 8 + 1),
+    "a slice with a step": lambda: np.zeros(16)[::2],
+    "a reversed array": lambda: np.zeros(8)[::-1],
+}
+_ARRAYS_READ_BY_VALUE = {
+    "an array at the limit": lambda: np.zeros(_FROZEN_ARRAY_BYTES // 8),
+    "a C-ordered array": lambda: np.zeros((2, 3)),
+    "a Fortran-ordered array": lambda: np.zeros((2, 3), order="F"),
+    "a view with a new dimension": lambda: np.zeros(6)[None, :],
+}
+
+
+@pytest.mark.parametrize("kind", sorted(_ARRAYS_READ_BY_ADDRESS) + sorted(_ARRAYS_READ_BY_VALUE))
+def test_read_by_address_says_whether_numba_compiles_the_address_of_an_array(kind):
+    """``_read_by_address`` is true for an array whose address numba compiles, and false for any other array.
+
+    numba writes the values of an array that a function reads in a global into the code if the array is C- or
+    Fortran-contiguous and has at most ``_FROZEN_ARRAY_BYTES`` bytes. A function that reads any other array holds the
+    address of the array. The test compiles a function that sums the array and then changes one element of the array.
+    The function returns the new sum if it holds the address, and the old sum if it holds the values. The test fails
+    if a numba version applies another rule.
+    """
+    by_address = kind in _ARRAYS_READ_BY_ADDRESS
+    array = (_ARRAYS_READ_BY_ADDRESS if by_address else _ARRAYS_READ_BY_VALUE)[kind]()
+    assert _read_by_address(array) is by_address
+    total = njit(_make("def f():\n    return X.sum()\n", X=array))
+    assert total() == 0.0
+    array[(0,) * array.ndim] = 7.0
+    assert total() == (7.0 if by_address else 0.0)
+
+
+@pytest.mark.parametrize("kind", sorted(_ARRAYS_READ_BY_ADDRESS))
+def test_the_walk_for_an_alias_records_each_array_whose_address_numba_compiles(kind):
+    """``_canon_value`` appends each array whose address numba compiles to the list in ``_ENUM_CLASSES_MET``.
+
+    The text of an array holds its values and no address, so two such arrays with equal values have one text.
+    ``@proxy`` and ``cres`` therefore compare the arrays that the walks of two bodies met. ``P`` and ``Q`` hold two
+    arrays with equal values, and ``R`` is the array of ``P`` in one function and the array of ``Q`` in the other. The
+    two functions have one text and two lists. The list holds an array once for each place that holds it, even if the
+    place is a tuple that the walk meets twice. A walk that is not for an alias records nothing, and no walk records
+    an array whose values numba writes into the code.
+    """
+    from numbox.utils.fingerprint import _ENUM_CLASSES_MET
+
+    first, second = _ARRAYS_READ_BY_ADDRESS[kind](), _ARRAYS_READ_BY_ADDRESS[kind]()
+    source = "def f(x):\n    return len(P) + len(Q) + len(R) + x\n"
+
+    def walk(function, fold_named=_FOLD_NAMED_FOR_ALIAS):
+        met = []
+        token = _ENUM_CLASSES_MET.set(met)
+        try:
+            return _fingerprint_function(function, set(), fold_named), [id(array) for array in met]
+        finally:
+            _ENUM_CLASSES_MET.reset(token)
+
+    for wrap in (lambda held: held, lambda held: (held, 0.0)):
+        p, q = wrap(first), wrap(second)
+        text, met = walk(_make(source, P=p, Q=q, R=p))
+        other_text, other_met = walk(_make(source, P=p, Q=q, R=q))
+        assert text == other_text
+        assert met == [id(first), id(second), id(first)] and other_met == [id(first), id(second), id(second)]
+        for fold_named in (False, True):
+            assert walk(_make(source, P=p, Q=q, R=p), fold_named)[1] == []
+    for make in _ARRAYS_READ_BY_VALUE.values():
+        frozen = make()
+        assert walk(_make(source, P=frozen, Q=frozen, R=frozen))[1] == []
+
+
+def test_two_arrays_are_one_value_only_if_they_are_one_array():
+    """``_opaque_values_match`` treats two arrays as one value only if they are one object.
+
+    numba can compile the address of an array, and two arrays with equal values are then two values. ``==`` compares
+    two arrays element by element. Its result for two arrays of one element is true or false, so the comparison by
+    ``==`` would treat two equal arrays of one element as one value. An array also matches no value of another kind,
+    on either side of the comparison. The test uses a value whose ``__eq__`` returns True for every operand.
+    """
+    class EqualsAll:
+        def __eq__(self, other):
+            return True
+
+    first, second = np.zeros(1), np.zeros(1)
+    assert _opaque_values_match([first], [first])
+    assert not _opaque_values_match([first], [second])
+    assert not _opaque_values_match([first], [EqualsAll()])
+    assert not _opaque_values_match([EqualsAll()], [first])
+    assert _opaque_values_match([EqualsAll()], [EqualsAll()])
 
 
 @pytest.mark.parametrize("fold_named", [False, True, _FOLD_NAMED_FOR_ALIAS])

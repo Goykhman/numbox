@@ -1660,6 +1660,154 @@ def test_bodies_that_differ_in_the_enum_class_of_a_tuple_that_they_read_twice_ar
     assert (first(1.0), second(1.0)) == (4.0, 5.0)
 
 
+@pytest.mark.parametrize("route", ["module attribute", "closure", "tuple", "helper", "body without a fingerprint"])
+@pytest.mark.parametrize("kind", ["above the limit", "not contiguous"])
+def test_bodies_that_read_two_arrays_by_address_each_read_their_own_array(kind, route):
+    """Two bodies each read their own array if numba compiles the address of the array and the two arrays are equal.
+
+    numba writes the values of an array that a body reads in a global into the code if the array is C- or
+    Fortran-contiguous and has at most 10**6 bytes. A body that reads any other array holds the address of the array,
+    and it reads the values that the array holds when it runs. The alias holds the values of an array and no address,
+    so two bodies with one source that read two such arrays with equal values compute one alias. numbox compares the
+    arrays that the two bodies read, publishes the second body under a name of its own and warns with
+    ``AliasCollisionWarning``. The callers are compiled after both bodies exist, and the test then changes one element
+    of the second array. If numbox treated the two bodies as one, the caller of the first would read the array of the
+    second. A body that reads the same array as an earlier body is that body registered twice, and it keeps the alias
+    without a warning. Two bodies that read two equal arrays whose values numba writes into the code share the alias
+    too.
+
+    The body reads the array as a module attribute, in its closure, in a tuple or through a helper that it calls. In
+    a fifth case the body reads the array as a module attribute beside a class that the test defines. That body has
+    no fingerprint, so numbox names it with the weaker walk. Each case fills its arrays with another number, so no two
+    cases share an alias.
+    """
+    import types
+
+    from numba.extending import register_jitable
+
+    from numbox.core.proxy.proxy import AliasCollisionWarning
+
+    routes = ["module attribute", "closure", "tuple", "helper", "body without a fingerprint"]
+    cases = [(k, r) for k in ("above the limit", "not contiguous") for r in routes]
+    fill = float(1 + cases.index((kind, route)))
+    helpers = types.ModuleType("helpers")
+    helpers.Pair = collections.namedtuple("Pair", ["a", "b"])
+
+    def by_address():
+        return np.full(200_000, fill) if kind == "above the limit" else np.full(16, fill)[::2]
+
+    def by_value():
+        return np.full(8, fill)
+
+    def make(array):
+        helpers.X, helpers.T = array, (array, 1.0)
+        if route == "module attribute":
+            def body(i):
+                return helpers.X[i]
+        elif route == "closure":
+            def body(i):
+                return array[i]
+        elif route == "tuple":
+            def body(i):
+                return helpers.T[0][i]
+        elif route == "helper":
+            @register_jitable
+            def helper(i):
+                return helpers.X[i]
+
+            def body(i):
+                return helper(i)
+        else:
+            def body(i):
+                return helpers.Pair(helpers.X[i], 0.0).a
+        return proxy(float64(numba.int64))(body)
+
+    first_array, second_array = by_address(), by_address()
+    first = make(first_array)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", AliasCollisionWarning)
+        again = make(first_array)
+    assert again._numbox_proxy_alias == first._numbox_proxy_alias, "one body registered twice was taken for two bodies"
+    with pytest.warns(AliasCollisionWarning):
+        second = make(second_array)
+    assert first._numbox_proxy_alias != second._numbox_proxy_alias
+
+    @njit(float64(numba.int64))
+    def call_first(i):
+        return first(i)
+
+    @njit(float64(numba.int64))
+    def call_second(i):
+        return second(i)
+
+    second_array[3] = 7.0
+    assert (call_first(3), call_second(3)) == (fill, 7.0), "a jitted caller read the array of the other body"
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", AliasCollisionWarning)
+        frozen_first, frozen_second = make(by_value()), make(by_value())
+    assert frozen_first._numbox_proxy_alias == frozen_second._numbox_proxy_alias
+
+
+@pytest.mark.parametrize("decorator", ["proxy", "cres"])
+def test_a_second_cached_body_over_another_array_by_address_is_compiled_without_numbas_cache(decorator):
+    """numbox compiles the second of two cached bodies that read two arrays by address without numba's cache.
+
+    The two bodies have one source and read an array above the limit as a module attribute, so numba's key gives them
+    one cache entry. numbox treats the two arrays as two values of the bodies, as it treats two enum classes. It
+    therefore compiles the second body without numba's cache, and ``explain_cache_key`` names the shared entry for
+    that body. numba itself saves no entry for a body whose code holds an address, and it warns that it cannot cache
+    the first body. The test ignores that warning. After the test changes the second array, each body returns the
+    element of its own array. A ``cres`` function follows the same rule without an ``AliasCollisionWarning``.
+    """
+    import types
+
+    from numba.core.errors import NumbaWarning
+
+    from numbox.core.cache_key import explain_cache_key
+    from numbox.core.proxy.proxy import AliasCollisionWarning
+    from numbox.utils.highlevel import cres
+
+    fill = 31.0 if decorator == "proxy" else 32.0
+    helpers = types.ModuleType("helpers")
+
+    def make(array):
+        helpers.X = array
+
+        def body(i):
+            return helpers.X[i]
+        if decorator == "proxy":
+            return proxy(float64(numba.int64), jit_options={"cache": True})(body)
+        return cres(float64(numba.int64), cache=True)(body)
+
+    first_array, second_array = np.full(200_000, fill), np.full(200_000, fill)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", "Cannot cache compiled function", NumbaWarning)
+        warnings.simplefilter("error", AliasCollisionWarning)
+        first = make(first_array)
+        if decorator == "proxy":
+            with pytest.warns(AliasCollisionWarning):
+                second = make(second_array)
+        else:
+            second = make(second_array)
+
+    @njit(float64(numba.int64))
+    def call_first(i):
+        return first(i)
+
+    @njit(float64(numba.int64))
+    def call_second(i):
+        return second(i)
+
+    second_array[3] = 7.0
+    assert (call_first(3), call_second(3)) == (fill, 7.0), "a jitted caller read the array of the other body"
+    first_body, second_body = (first.as_func, second.as_func) if decorator == "proxy" else (first, second)
+    assert explain_cache_key(first_body)["alias"].startswith("numbox_")
+    shared = "compiles without an on-disk cache: another function of this process has the same alias and the same cache"
+    with pytest.raises(ValueError, match=shared):
+        explain_cache_key(second_body)
+
+
 def test_a_body_registered_twice_keeps_its_alias_when_another_walk_runs_inside_its_first_walk():
     """One body registered twice keeps its alias if a walk of another kind runs inside the walk of its first registration.
 

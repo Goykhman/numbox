@@ -629,8 +629,8 @@ again each time that it meets one: a function together with the containers that 
 with the values of its members. A tuple that holds one function twice, where that function reads the next such tuple,
 therefore doubles the time with each level. numbox also computes the description of some containers once for each place
 that holds them when it computes the alias of a ``@proxy`` or ``cres`` function. These are the containers from which it
-reaches an enum class or an enum member, directly or through a function in the container. Two equal containers have the
-same description, whether they are one object or two.
+reaches an enum class, an enum member or an array whose address numba compiles, directly or through a function in the
+container. Two equal containers have the same description, whether they are one object or two.
 
 A fingerprint describes a number or a string by its ``repr``. ``repr`` writes every NaN as ``nan``, and numba compiles
 the sign and the payload of a NaN into the code. The description of a ``float`` or a ``complex`` with a NaN therefore
@@ -650,7 +650,11 @@ array, a slice with a step, a reversed array, a broadcast array and a view with 
 ``v[None, :]`` or ``np.atleast_2d(v)``, can have other strides. An array without elements can also have other strides.
 numbox hashes a copy of the values of an array. A fingerprint therefore takes time and memory in proportion to the
 number of elements of the array. That also holds for a view that repeats a few values, such as the result of
-``np.broadcast_to``.
+``np.broadcast_to``. The description holds the values of an array and not its address. numba compiles the address of an
+array that is neither C- nor Fortran-contiguous or that has more than 10**6 bytes, and a function that reads such an
+array reads the values that the array holds when the function runs. numba does not cache a function that holds such an
+address. numbox compares such arrays between two ``@proxy`` bodies with one alias (:ref:`If numbox warns of an alias
+collision <proxy_alias_collision>`).
 
 The strides of an array can differ between two processes of one program. A worker process that receives a jitted
 function by ``pickle`` can also receive a copy of an array that the function reads by a bare name. ``pickle`` does not
