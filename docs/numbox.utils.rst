@@ -645,7 +645,7 @@ same name and the same values, in two classes with the same qualified name, have
 A fingerprint describes a NumPy array by its dtype, its shape and a hash of its values. numba also compiles the strides
 and the memory order of an array that a function reads in a global. The description therefore also holds the strides of
 an array, unless they are the strides of a C-ordered array of that shape. A C-ordered array that NumPy creates has those
-strides, unless it has no elements, and its description then holds no strides. A Fortran-ordered array, a transposed
+strides if it has elements, and its description then holds no strides. A Fortran-ordered array, a transposed
 array, a slice with a step, a reversed array, a broadcast array and a view with a dimension that NumPy added, such as
 ``v[None, :]`` or ``np.atleast_2d(v)``, can have other strides. An array without elements can also have other strides.
 numbox hashes a copy of the values of an array. A fingerprint therefore takes time and memory in proportion to the

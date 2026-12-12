@@ -1133,6 +1133,67 @@ def test_the_walk_names_the_variable_and_the_function_that_hold_each_numbox_func
     ]))
 
 
+def test_the_walk_reads_a_container_without_a_numbox_function_once():
+    """``_reachable_aliases`` reads a container in which it found no numbox function once for each function.
+
+    numba runs the walk for each function that it caches. A list sits under twelve tuples, each of which holds the one
+    below it twice. 4096 paths lead to the list, and the walk reads the list once. The walk reads a container that
+    holds a numbox function at each place, and each place is an item of the result. A list that holds itself ends the
+    walk, and the result holds the numbox function beside it. The walk keeps what it has read for one function only.
+    A list can hold a helper that reads the list. The result then names the numbox function in the list once for the
+    caller and once for the helper.
+    """
+    from numba.core.types import float64
+
+    from numbox.utils.fingerprint import _reachable_aliases
+    from numbox.utils.highlevel import cres
+
+    class Counted(list):
+        reads = 0
+
+        def __iter__(self):
+            type(self).reads += 1
+            return super().__iter__()
+
+    def body(x):
+        return x + 1.0
+
+    one = cres(float64(float64))(body)
+    alias = one._numbox_jit_alias
+    data = Counted([1.0])
+    for _ in range(12):
+        data = (data, data)
+    row = (one,)
+    table = (row, row)
+    loop = [one]
+    loop.append(loop)
+
+    def reads_data(x):
+        return x + data[0][0]
+
+    def reads_table(x):
+        return table[1][0](x)
+
+    def reads_loop(x):
+        return loop[0](x)
+
+    def helper(x):
+        return handlers[1](x)
+
+    handlers = [helper, one]
+
+    def reads_handlers(x):
+        return handlers[0](x)
+
+    here = f"{__name__}.{reads_data.__qualname__.rsplit('.', 1)[0]}"
+    assert _reachable_aliases(reads_data) == () and Counted.reads == 1
+    assert _reachable_aliases(reads_table) == (
+        f"{alias} as table[0][0] in {here}.reads_table", f"{alias} as table[1][0] in {here}.reads_table")
+    assert _reachable_aliases(reads_loop) == (f"{alias} as loop[0] in {here}.reads_loop",)
+    assert _reachable_aliases(reads_handlers) == (
+        f"{alias} as handlers[1] in {here}.helper", f"{alias} as handlers[1] in {here}.reads_handlers")
+
+
 def test_reachable_aliases_reads_a_name_that_the_globals_lack_on_builtins(monkeypatch):
     """``_reachable_aliases`` follows a name that a function's globals lack to the value that ``builtins`` holds.
 

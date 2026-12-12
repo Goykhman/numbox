@@ -497,7 +497,7 @@ or caching disabled, which also silences the warning.
 If the kernel compiles in every process without a warning
 *********************************************************
 
-numbox disables the kernel's cache without a warning in three cases, and ``NUMBA_DEBUG_CACHE=1`` then prints no line
+numbox disables the kernel's cache without a warning in four cases, and ``NUMBA_DEBUG_CACHE=1`` then prints no line
 for the kernel:
 
 - A formula is a ``@cfunc``. The kernel calls such a function at its address in the process that compiled it, and

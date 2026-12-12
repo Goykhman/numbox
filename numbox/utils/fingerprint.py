@@ -1556,6 +1556,12 @@ def _reachable_aliases(func: FunctionType) -> tuple[str, ...]:
     one of those modules holds. A module that the function reaches in two ways therefore has the same ``<name>`` in
     every process, and two modules that hold each other end the walk.
 
+    For each function, the walk reads a tuple, a list, a set or a dict again only if it found a numbox function in
+    that container. numba runs the walk for each function that it caches. The time of the walk therefore does not grow
+    with the number of paths that lead to a container without a numbox function. The walk reads a container that holds
+    a numbox function at each place where it meets the container, because each place is an item of the result. It does
+    not read a container again from inside that container. A container that holds itself therefore ends the walk.
+
     In a module, the walk matches the names in ``co_names``, as ``_fingerprint_module_attrs`` does, and does not
     check which attributes the code reads. The result can therefore hold an alias that the compiled code never calls.
     If such an alias changes, numbox discards an entry that was still right, and numba compiles the caller once more.
@@ -1602,12 +1608,14 @@ def _reachable_aliases(func: FunctionType) -> tuple[str, ...]:
         where = f"{_module_name(function)}.{function.__qualname__}"
         looked_into: set[int] = set()
         modules: deque = deque()
+        # The containers that the walk is reading and those in which it found no numbox function.
+        without: set[int] = set()
 
         def held(value: Any, name: str):
             """Yield the alias and the name of each numbox function in ``value``.
 
             The generator enters each function in ``value``. It queues each module in ``value`` that the walk has not
-            yet looked into for ``function``.
+            yet looked into for ``function``. It yields nothing for a container in ``without``.
             """
             if isinstance(value, CompileResultWAP):
                 alias = getattr(value, "_numbox_jit_alias", None)
@@ -1624,15 +1632,22 @@ def _reachable_aliases(func: FunctionType) -> tuple[str, ...]:
             elif isinstance(value, (DUFunc, GUFunc, StencilFunc, JitClassType)):
                 for function in _compiled_functions(value):
                     enter(function)
-            elif isinstance(value, (tuple, list)):
-                for position, element in enumerate(value):
-                    yield from held(element, f"{name}[{position}]")
-            elif isinstance(value, (set, frozenset)):
-                for element in value:
-                    yield from held(element, f"{name}[]")
-            elif isinstance(value, dict):
-                for element in value.values():
-                    yield from held(element, f"{name}[]")
+            elif isinstance(value, (tuple, list, set, frozenset, dict)):
+                if id(value) in without:
+                    return
+                without.add(id(value))
+                if isinstance(value, (tuple, list)):
+                    places = ((f"{name}[{position}]", element) for position, element in enumerate(value))
+                else:
+                    elements = value.values() if isinstance(value, dict) else value
+                    places = ((f"{name}[]", element) for element in elements)
+                holds_one = False
+                for place, element in places:
+                    for item in held(element, place):
+                        holds_one = True
+                        yield item
+                if holds_one:
+                    without.discard(id(value))
             elif isinstance(value, ModuleType) and id(value) not in looked_into:
                 looked_into.add(id(value))
                 modules.append((name, value))
