@@ -3300,6 +3300,64 @@ def test_the_text_of_a_nan_is_computed_from_the_type_of_the_value_and_for_the_co
         assert _canon_value(reports(reported), set()) == "'ab'"
 
 
+_ARRAYS_WITH_OTHER_STRIDES = {
+    "a Fortran-ordered copy": (lambda: np.asfortranarray(np.arange(6.0).reshape(2, 3)), (8, 16)),
+    "a transposed array": (lambda: np.arange(6.0).reshape(3, 2).T, (8, 16)),
+    "a slice with a step": (lambda: np.arange(12.0).reshape(2, 6)[:, ::2], (48, 16)),
+    "a reversed array": (lambda: np.arange(6.0)[::-1], (-8,)),
+    "a view with a new first dimension": (lambda: np.arange(6.0)[None, :], (0, 8)),
+    "a view with a new last dimension": (lambda: np.arange(6.0)[:, None], (8, 0)),
+    "a broadcast array": (lambda: np.broadcast_to(np.arange(3.0), (2, 3)), (0, 8)),
+}
+
+
+@pytest.mark.parametrize("fold_named", [False, True, _FOLD_NAMED_FOR_ALIAS])
+@pytest.mark.parametrize("kind", sorted(_ARRAYS_WITH_OTHER_STRIDES))
+def test_the_text_of_an_array_holds_strides_that_are_not_those_of_c_order(kind, fold_named):
+    """The fingerprint of a function changes with the strides of an array that the function reads.
+
+    numba compiles the strides and the memory order of a global array into the code. Each array of the test has the
+    values and the shape of its C-ordered copy, but different strides. The text of the copy is its dtype, its shape
+    and the hash of its values. The text of the array also holds the strides. The function reads the array in a
+    global and in a tuple.
+    """
+    build, strides = _ARRAYS_WITH_OTHER_STRIDES[kind]
+    other = build()
+    plain = other.copy()
+    assert other.strides == strides
+    assert plain.strides != strides
+    assert plain.shape == other.shape and np.array_equal(plain, other)
+    text = f"ndarray(<f8;{plain.shape};{hashlib.sha256(plain.tobytes()).hexdigest()}"
+    assert _canon_value(plain, set(), fold_named) == text + ")"
+    assert _canon_value(other, set(), fold_named) == text + f";strides={strides})"
+
+    def texts(held):
+        readers = [_make("def f(x):\n    return x, HELD\n", HELD=value) for value in (held, (held, 1.0))]
+        return [_fingerprint_function(f, set(), fold_named) for f in readers]
+
+    for of_the_copy, of_the_array in zip(texts(plain), texts(other)):
+        assert of_the_copy != of_the_array
+
+
+@pytest.mark.parametrize("dtype", ["<f8", "<i4", "<c16", "S3", [("a", "<f8"), ("b", "<i2")]])
+def test_the_text_of_an_array_with_the_strides_of_c_order_holds_no_strides(dtype):
+    """The text of an array with the strides of C order is its dtype, its shape and the hash of its values.
+
+    A C-ordered array that NumPy creates has those strides, unless it has no elements. The strides follow from the
+    shape and from the size of an element, which differs between the dtypes of the test. An array without elements
+    has no values that could distinguish two arrays. Two such arrays with the same shape and different strides
+    still have two texts.
+    """
+    for shape in [(), (1,), (5,), (2, 3), (1, 6), (6, 1), (2, 1, 3), (4, 3, 2, 2)]:
+        created = np.zeros(shape, dtype)
+        assert _canon_value(created, set()).endswith(f";{shape};{hashlib.sha256(created.tobytes()).hexdigest()})")
+
+    wide, narrow = np.zeros((2, 6), dtype)[:, :0], np.zeros((2, 3), dtype)[:, :0]
+    assert wide.shape == narrow.shape == (2, 0)
+    assert wide.strides != narrow.strides
+    assert _canon_value(wide, set()) != _canon_value(narrow, set())
+
+
 @pytest.mark.parametrize("fold_named", [False, True, _FOLD_NAMED_FOR_ALIAS])
 def test_the_fingerprint_of_a_function_follows_the_members_of_an_enum_class_that_it_reads(fold_named):
     """A function that reads an enum class gets another fingerprint when a member of the class has another value.

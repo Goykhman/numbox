@@ -642,6 +642,29 @@ description does not use the ``repr`` of a member. A class decorated with ``enum
 module and its name, without the value. The description does not identify the class of the member. Two members with the
 same name and the same values, in two classes with the same qualified name, have one description.
 
+A fingerprint describes a NumPy array by its dtype, its shape and a hash of its values. numba also compiles the strides
+and the memory order of an array that a function reads in a global. The description therefore also holds the strides of
+an array, unless they are the strides of a C-ordered array of that shape. A C-ordered array that NumPy creates has those
+strides, unless it has no elements, and its description then holds no strides. A Fortran-ordered array, a transposed
+array, a slice with a step, a reversed array, a broadcast array and a view with a dimension that NumPy added, such as
+``v[None, :]`` or ``np.atleast_2d(v)``, can have other strides. An array without elements can also have other strides.
+numbox hashes a copy of the values of an array. A fingerprint therefore takes time and memory in proportion to the
+number of elements of the array. That also holds for a view that repeats a few values, such as the result of
+``np.broadcast_to``.
+
+The strides of an array can differ between two processes of one program. A worker process that receives a jitted
+function by ``pickle`` can also receive a copy of an array that the function reads by a bare name. ``pickle`` does not
+keep the strides of every array, so the copy can have other strides than the array has in the program. numba compiles
+the strides of the copy in the worker, and the worker then computes another fingerprint for the function than the
+program computes.
+
+A fingerprint does not describe whether an array is read-only. numba compiles that flag for an array that a function
+reads in some ways, for example through an attribute of a module. An edit to the flag alone does not change a
+fingerprint, and a cached function can keep the code that numba compiled before the edit. Delete the cache files of the
+code that reads such an array after an edit to the flag alone. Two ``@proxy`` bodies that differ only in that flag of an
+array compute the same alias. numbox does not compare the flag between two such bodies, so a caller of one body can run
+the code of the other.
+
 A fingerprint describes data. It does not describe the code of a class. numba can call a method of a class while it
 compiles a function that reads an instance of the class in a global. For example, it evaluates the condition ``X == 3``
 of a branch with the ``__eq__`` of the class of ``X``. An edit to a method of an enum class therefore does not change

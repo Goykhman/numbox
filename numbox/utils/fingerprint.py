@@ -336,6 +336,27 @@ def _member_content(member: enum.Enum) -> str:
     return ""
 
 
+def _strides_text(array: np.ndarray) -> str:
+    """Return the strides of an array as a part of its text, unless they are the strides of C order.
+
+    numba compiles the strides and the memory order of an array that a function reads in a global. The text of an
+    array therefore holds the strides beside the dtype, the shape and the hash of the values.
+
+    The part is empty if the stride of the last dimension is the size of an element, and the stride of every other
+    dimension is the stride of the next dimension times the length of the next dimension. A C-ordered array that
+    NumPy creates has those strides, unless it has no elements. A Fortran-ordered array, a slice with a step and a
+    view with a dimension that NumPy added, such as ``v[None, :]``, can have other strides. An array without elements
+    can also have other strides.
+    """
+    usual, step = [], array.itemsize
+    for length in reversed(array.shape):
+        usual.append(step)
+        step *= length
+    if array.strides == tuple(reversed(usual)):
+        return ""
+    return f";strides={array.strides}"
+
+
 def _canon_value(value: Any, seen: set[int], fold_named: bool | str = False) -> str:
     if fold_named == _FOLD_NAMED_FOR_ALIAS and isinstance(value, (enum.EnumMeta, enum.Enum)):
         # The class is recorded here, before any text is returned: the next test returns the text of a member that is
@@ -367,7 +388,7 @@ def _canon_value(value: Any, seen: set[int], fold_named: bool | str = False) -> 
             raw = hashlib.sha256(data.tobytes()).hexdigest()
         except (ValueError, TypeError) as e:
             raise _Unfingerprintable(f"unhashable ndarray {value.dtype.str}") from e
-        return f"ndarray({_dtype_key(data.dtype)};{value.shape};{raw})"
+        return f"ndarray({_dtype_key(data.dtype)};{value.shape};{raw}{_strides_text(value)})"
     if isinstance(value, np.dtype):
         # A dtype object, as DT in np.zeros(n, dtype=DT). numba compiles in the type that it stands for, and _dtype_key
         # keeps the layout of a structured dtype. A module attribute that holds one gets the same text.

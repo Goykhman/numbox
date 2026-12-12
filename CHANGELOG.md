@@ -244,6 +244,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   reads one of them does not change. The fingerprint of a function changes with this release if the function reads a NaN
   with other bits. A computation such as `float("inf") - float("inf")` returns such a NaN on x86-64, where its result
   has the sign bit set. numbox handles a changed fingerprint as the entry above describes.
+- A cached function kept its code after an edit to the memory order or the strides of an array that it reads. A struct
+  method, a `compile_kernel` formula, a derive, a `digest` callback, a `@proxy` function and a `cres` function all had
+  the defect. numba compiles the strides and the memory order of a global array into the code. The fingerprint held the
+  dtype, the shape and a hash of the values of an array. A function that read `X = np.arange(6.0).reshape(2, 3)`
+  therefore kept its code after an edit to `X = np.asfortranarray(X)`, and `X.strides[0]` returned 24 instead of 8. The
+  fingerprint now also holds the strides of an array, unless they are the strides of a C-ordered array of that shape. A
+  C-ordered array that NumPy creates has those strides, unless it has no elements. The fingerprint of a function that
+  reads an array with those strides does not change. The fingerprint of a function changes with this release if the
+  function reads an array with other strides. A Fortran-ordered array, a transposed array, a slice with a step, a
+  reversed array, a broadcast array and a view with a dimension that NumPy added, such as `v[None, :]` or
+  `np.atleast_2d(v)`, can have other strides. An array without elements can also have other strides. numbox handles a
+  changed fingerprint as the entry on an enum member above describes.
 - A cached `@proxy` function or `cres` function kept its alias and its cache entry after a change to a `@guvectorize`
   function, a `@stencil` function or a method of a jitclass that it calls. Such a change is an edit to the code of that
   function in another file, or a new value of a global that it reads, as in `K = math.cos` after `K = math.sin`. A later
