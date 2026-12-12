@@ -1136,46 +1136,63 @@ def test_the_walk_names_the_variable_and_the_function_that_hold_each_numbox_func
 def test_the_walk_reads_a_container_without_a_numbox_function_once():
     """``_reachable_aliases`` reads a container in which it found no numbox function once for each function.
 
-    numba runs the walk for each function that it caches. A list sits under twelve tuples, each of which holds the one
-    below it twice. 4096 paths lead to the list, and the walk reads the list once. The walk reads a container that
-    holds a numbox function at each place, and each place is an item of the result. A list that holds itself ends the
-    walk, and the result holds the numbox function beside it. The walk keeps what it has read for one function only.
-    A list can hold a helper that reads the list. The result then names the numbox function in the list once for the
-    caller and once for the helper.
+    numba runs the walk for each function that it caches. A list, a tuple, a set and a dict sit under twelve tuples,
+    each of which holds the one below it twice. 4096 paths lead to each of the four, and a second variable holds them
+    as well. The walk reads each of the four once. The walk reads a container that holds a numbox function at each
+    place, and each place is an item of the result. A list that holds itself ends the walk, and a dict that holds
+    itself ends it too. A module has such a dict if it keeps ``globals()`` in a global. In both cases the result names
+    the numbox function that the container holds. The walk keeps what it has read for one function only. A list can
+    hold a helper that reads the list. The result then names the numbox function in the list once for the caller and
+    once for the helper.
     """
     from numba.core.types import float64
 
     from numbox.utils.fingerprint import _reachable_aliases
     from numbox.utils.highlevel import cres
 
-    class Counted(list):
-        reads = 0
+    def counted(kind, content):
+        # The walk reads a dict through values() and each other container through iteration.
+        class Counted(kind):
+            reads = 0
 
-        def __iter__(self):
-            type(self).reads += 1
-            return super().__iter__()
+            def __iter__(self):
+                type(self).reads += 1
+                return super().__iter__()
+
+            def values(self):
+                type(self).reads += 1
+                return super().values()
+
+        return Counted(content)
 
     def body(x):
         return x + 1.0
 
     one = cres(float64(float64))(body)
     alias = one._numbox_jit_alias
-    data = Counted([1.0])
+    leaves = (counted(list, [1.0]), counted(tuple, (2.0,)), counted(set, {3.0}), counted(dict, {"key": 4.0}))
+    data = leaves
     for _ in range(12):
         data = (data, data)
-    row = (one,)
+    again = list(leaves)
+    row = (one, 1.0)
     table = (row, row)
     loop = [one]
     loop.append(loop)
+    names = {"one": one}
+    names["names"] = names
 
     def reads_data(x):
-        return x + data[0][0]
+        return x + data[0][0] + len(again)
 
     def reads_table(x):
         return table[1][0](x)
 
     def reads_loop(x):
         return loop[0](x)
+
+    def reads_names(x):
+        return names["one"](x)
 
     def helper(x):
         return handlers[1](x)
@@ -1186,10 +1203,11 @@ def test_the_walk_reads_a_container_without_a_numbox_function_once():
         return handlers[0](x)
 
     here = f"{__name__}.{reads_data.__qualname__.rsplit('.', 1)[0]}"
-    assert _reachable_aliases(reads_data) == () and Counted.reads == 1
+    assert _reachable_aliases(reads_data) == () and [type(leaf).reads for leaf in leaves] == [1, 1, 1, 1]
     assert _reachable_aliases(reads_table) == (
         f"{alias} as table[0][0] in {here}.reads_table", f"{alias} as table[1][0] in {here}.reads_table")
     assert _reachable_aliases(reads_loop) == (f"{alias} as loop[0] in {here}.reads_loop",)
+    assert _reachable_aliases(reads_names) == (f"{alias} as names[] in {here}.reads_names",)
     assert _reachable_aliases(reads_handlers) == (
         f"{alias} as handlers[1] in {here}.helper", f"{alias} as handlers[1] in {here}.reads_handlers")
 

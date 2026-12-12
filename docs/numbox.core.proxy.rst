@@ -544,7 +544,8 @@ numbox records, beside the cache entry of a function, each numbox function that 
 was written, and the variable that held it. The record covers a proxied function that the code calls, and a ``cres``
 function or an ``.as_func`` that it holds as a constant. numbox looks for them in the globals that the code reads, in
 its closure variables and default arguments, in the tuples, lists, sets and dicts among those values, and in the
-attributes of the modules among them. It looks in the same places of each function that the code calls and that numba
+attributes of the modules among them. In a module it reads each attribute whose name the code uses anywhere, as a global
+or as an attribute of any value. It looks in the same places of each function that the code calls and that numba
 compiles into the caller. Such a function is a jitted function, a ``@vectorize``, ``@guvectorize`` or ``@stencil``
 function, a plain Python function, or a method of a jitclass. If a later run finds another function in one of these
 variables, or a numbox function in another variable, numbox discards the entry, and numba compiles the caller again::
@@ -599,12 +600,26 @@ that calls a numbox function, which it could not call. It compiles the caller an
 The check has three limits. numbox finds no function that the code reaches in a way that is not listed above, such as
 through the implementation of an ``@overload`` that you wrote. It finds no function that the code reads on a module with
 a module-level ``__getattr__`` in another way than directly, for example after the code has stored the module in a local
-variable. The record names the variable that holds a numbox function, and not the variable that holds a jitted function.
-A later run can therefore bind a global to another jitted function and leave the record unchanged, if the caller also
-reaches both jitted functions in another way. Two closures that one factory returned also leave it unchanged when a
-later run exchanges them between the caller's variables, because the record names both by the same module and qualified
-name. numba then loads the entry, as it does without numbox, and the caller calls the functions as the earlier run held
-them.
+variable. The third limit is what the record names. It names each numbox function with the variable that holds it and
+the function whose code reads the variable. It does not name the jitted function or the module that a variable holds.
+numbox therefore notices that a later run bound a global to another jitted function, or to another module, only if the
+record differs between the two runs. The record is the same in both runs in cases such as these:
+
+- The two jitted functions call their numbox functions through one helper that both call. The record names the helper.
+- The two jitted functions have the same module and qualified name and call the same numbox functions. Two functions
+  that an ``if`` branch and its ``else`` branch define under one name can be such a pair. For the same reason, two
+  closures that one factory returned leave the record unchanged when a later run exchanges them between the caller's
+  variables.
+- numbox finds both jitted functions in another of the places listed above as well. An attribute of a module is such a
+  place. In a caller that calls a global named ``op`` and reads a constant on the module ``fast``, numbox also reads
+  ``fast.op``, because the code uses the name ``op``.
+- numbox finds both modules in another place before it reaches the global. It reads the attributes of a module once for
+  each function, under the first name that leads to the module, and it takes the variables of a function in the order
+  of their names. Such a place is a variable whose name comes first. It holds one of the modules, or a dict that holds
+  both, such as the one that ``globals()`` returns.
+
+In each of these cases numba loads the entry, as it does without numbox, and the caller calls the functions as the
+earlier run held them.
 
 .. _proxy_after_0_7_10:
 

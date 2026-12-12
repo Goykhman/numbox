@@ -1572,11 +1572,18 @@ def _reachable_aliases(func: FunctionType) -> tuple[str, ...]:
     does when it compiles the code, so the ``__getattr__`` runs for an attribute that the module does not hold yet.
     :func:`_direct_module_reads` gives the reason.
 
-    The result names the variable that holds a numbox function, and not the variable that holds a jitted function.
-    A later run can bind a variable to another jitted function that the walk reaches in another way too. The result
-    is then the same in both runs. Two functions with the same module and qualified name, such as two closures
-    that one factory returned, give the same ``<function>``, so the result does not show which of the two holds a
-    numbox function. numba alone does not follow such a variable either.
+    The result names each numbox function with the variable that holds it. It does not name the jitted function or the
+    module that a variable holds. A later run can therefore bind a variable to another jitted function, or to another
+    module, and leave the result as it was. The result is the same in both runs in these cases, among others. Both
+    jitted functions reach their numbox functions through one function that both call, and each item names the function
+    that holds the numbox function. The walk reaches both jitted functions in another way too. A module is such a way.
+    The walk reads each attribute of a module whose name is in ``co_names``, so it reads ``fast.op`` for a function that
+    has a global ``op`` and reads a module ``fast``. numba alone does not follow such a variable either.
+
+    The walk looks into a module under the first name that leads to it. The result is therefore also the same if the
+    walk has looked into both modules before it reaches the variable that a later run binds to another module. It has
+    done so if other variables hold the two modules, or a container that holds both, and it takes those variables
+    first.
     """
     found: set[str] = set()
     entered: set[int] = set()
