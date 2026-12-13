@@ -267,8 +267,8 @@ has the same alias in every process. Python names the module of the main script 
 that ``multiprocessing`` starts with ``spawn`` imports the script as ``__mp_main__``. numbox uses ``__main__`` in both:
 in the names that it writes itself, and wherever numba's text of the signature or Python's text of the jit options
 holds ``__mp_main__``. A function of the script therefore normally has one alias in the program and in its workers. It
-has another alias in a worker if something else that the alias holds differs there. numbox does not replace the name
-in numba's text of a numba type that the function reads, for example. That text names the script's module for
+has another alias in a worker if something else that the alias holds differs there. For example, numbox does not
+replace the name in numba's text of a numba type that the function reads. That text names the script's module for
 ``types.NamedTupleClass`` of a class of the script, so a function that reads such a type has another alias in a
 worker. A program that imports the script as a module computes another alias for the function. A function that reads a
 value without a fingerprint can also have another alias in a process that received the function by pickle. :ref:`The

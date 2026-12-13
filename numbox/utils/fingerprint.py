@@ -1906,9 +1906,9 @@ def _fingerprint_function_best_effort(func: FunctionType, opaque: Optional[list]
             # The walk has entered this container, because it found no text for it. The walk computes no text for the
             # container again and folds the container's number.
             return f"container-ref({walked[id(value)][0]})"
-        # The text of a value is computed in one mode: with _FOLD_NAMED_FOR_ALIAS for an alias, with fold_named with
-        # fold_module_attrs, and without fold_named otherwise. With fold_named, a helper that the function calls is
-        # folded with the module attributes that the helper reads. With fold_module_attrs, a value without a text in
+        # The text of a value is computed in one mode: with _FOLD_NAMED_FOR_ALIAS for an alias, with fold_named if
+        # fold_module_attrs is set, and without fold_named otherwise. With fold_named, a helper that the function calls
+        # is folded with the module attributes that the helper reads. With fold_module_attrs, a value without a text in
         # that mode is entered below. The value's text without fold_named is not used instead, because that text leaves
         # out the functions and the types that a helper reads as module attributes. The entered text holds them.
         first = _FOLD_NAMED_FOR_ALIAS if for_alias else bool(fold_module_attrs)
