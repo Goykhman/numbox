@@ -375,12 +375,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   registration cannot disable its cache, so its cached code still does not change with such a function. ([#54])
 - numbox fingerprints a NumPy dtype object, such as the `DT` of `np.zeros(n, dtype=DT)`, by its layout. Before, a
   function that read a dtype object as a global, a closure value or a default had no fingerprint. A struct method or a
-  `compile_kernel` formula that reads one is now cached. Before, it compiled in every process.
+  `compile_kernel` formula that reads one is now cached. Before, it compiled in every process. ([#56])
 - Every `@proxy` and `cres` function, including numbox's own bindings, gets a new alias after the upgrade, because the
   fingerprint now holds the names of a function's parameters. A cached caller of such a function then compiles again
   once, and numbox emits a `StaleProxyCacheWarning` for each cache entry that it discards. The generated code of struct
   methods, `compile_kernel` formulas, derives and SQLite registrations, whose names numbox computes from fingerprints,
-  compiles again once for the same reason.
+  compiles again once for the same reason. ([#56])
 
 ### Fixed
 
@@ -427,39 +427,39 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   intrinsic as a global, a closure value or a default. It still puts a placeholder in place of a function without a
   fingerprint, jitted or not. Two callbacks that each call their intrinsic through such a jitted function, which the
   factory makes, therefore still share one anchor. Two intrinsics also share one anchor if their number is held by such
-  a function that their definition calls, such as a codegen helper that reads a numba type by its bare name.
+  a function that their definition calls, such as a codegen helper that reads a numba type by its bare name. ([#56])
 - A struct method or a `compile_kernel` formula that calls an `@intrinsic` of the user's through a module attribute, as
   in `helpers.scale(x)`, compiles without a cache. Before, numbox left the intrinsic out of the fingerprint and loaded
   the code compiled before an edit to it. An intrinsic of numba or numbox that its module holds under its own name is
   named instead, so code that calls it through its module stays cached. A SQLite registration cannot disable its cache,
-  so its cached code still does not change with such an intrinsic.
+  so its cached code still does not change with such an intrinsic. ([#56])
 - The weaker fingerprint folds a nested function, a lambda or a generator expression (on Python 3.10 and 3.11 also a
   list, set or dict comprehension) with the names that it uses, its argument counts and its flags, as the full
   fingerprint does. Two SQLite callbacks without a fingerprint that differ only there, such as one with `lambda: a.x`
   and one with `lambda: a.y`, therefore get two anchors, and so do two `@proxy` bodies two aliases. Before, the two
   callbacks got one anchor, and the second registration ran the code compiled for the first. The two bodies got one
-  alias, and a caller of the first ran the code compiled for the second.
+  alias, and a caller of the first ran the code compiled for the second. ([#56])
 - On Python 3.10 a function's fingerprint changes when a function nested in it reads another of its parameters, as a
   codegen that reads `b.literal_value` in place of `a.literal_value` does. It also changes when the parameters that
   nested code reads are swapped, as in `def pick(a, b)` and `def pick(b, a)` with the same body. In both cases the two
   versions have the same bytecode on 3.10, and the fingerprint now holds the position of the argument that fills each
   parameter that nested code reads. Before, a SQLite registration whose callback calls such an `@intrinsic` of the
   user's kept its anchor after the codegen edit, one whose callback calls such a jitted function kept it after the swap,
-  and each ran the code compiled before the edit.
+  and each ran the code compiled before the edit. ([#56])
 - The fingerprint of a function holds the names of its parameters and the number of positional-only ones.
   `def pick(a, b): return a - b` and `def pick(b, a): return b - a` have the same bytecode, but a call by keyword, such
   as `pick(a=2, b=3)`, returns -1 from the first and 1 from the second. Adding `/`, as in `def pick(a, b, /)`, makes the
   same call raise a `TypeError`. Before, such an edit kept the fingerprint, and a SQLite registration whose callback
-  calls the jitted function by keyword ran the code compiled before the edit.
+  calls the jitted function by keyword ran the code compiled before the edit. ([#56])
 - A struct method, a `compile_kernel` formula or a derive that calls a jitted function declared with `locals`, as in
   `@njit(locals={"x": int8})`, compiles again when a variable of that function is renamed. numba matches a `locals`
   entry to a variable by name, so the renamed variable loses its declared type. Before, the fingerprint stayed the same,
   and the code compiled while the variable still had its declared type was loaded. The digest of a SQLite registration
-  holds the names of such a function's variables in some cases only.
+  holds the names of such a function's variables in some cases only. ([#56])
 - A table-valued function whose body reads its output dtype as a global, as in `np.zeros(n, dtype=DT)`, now gets a full
   fingerprint if it reads nothing else without one. Its code then compiles again after a change to a module attribute
   that holds data and that the body reads, such as `config.SCALE`. Before, `digest` computed the weaker fingerprint for
-  such a body, which leaves out every module attribute.
+  such a body, which leaves out every module attribute. ([#56])
 
 ## [0.7.9] - 2026-11-05
 
@@ -1768,3 +1768,4 @@ No user-facing changes. The release removes a demonstration block that ran only 
 [#53]: https://github.com/Goykhman/numbox/pull/53
 [#54]: https://github.com/Goykhman/numbox/pull/54
 [#55]: https://github.com/Goykhman/numbox/pull/55
+[#56]: https://github.com/Goykhman/numbox/pull/56
