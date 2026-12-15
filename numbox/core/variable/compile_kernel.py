@@ -35,7 +35,7 @@ from numbox.core.variable.variable import (
 from numbox.core.cache_key import _settings_canon
 from numbox.utils.fingerprint import (
     _Unfingerprintable, _canon_value, _declared_types_text, _effective_flags, _fingerprint_function,
-    _flags_canon, _referenced_global_names, _safe_repr, _type_identity,
+    _flags_canon, _loaded_global_names, _read_through_builtins, _referenced_global_names, _safe_repr, _type_identity,
 )
 from numbox.utils.preprocessing import (
     _anchor_root, _anchored_or_uncached, _orphan_anchor_sweep,
@@ -66,21 +66,27 @@ def _formula_fingerprint(formula) -> tuple[str, bool]:
     arguments and its closure variables. It also holds the values of the globals that the function reads, recursively
     through the functions and dispatchers that it calls; a function already visited is not walked again.
 
-    The text also holds the module attributes that the function reads, as `_fingerprint_module_attrs` folds them
-    with ``fold_named``. Some values are hashed by their content. These are data, a dispatcher, a @vectorize
-    function, a plain Python function such as a @register_jitable helper, a cres value, an ExternalFunction and a
-    ctypes function pointer. Other values are hashed by module and name. These are a NumPy function, a builtin
-    function, and a function or a class of NumPy, numba, numbox or the standard library. A name is hashed only when
-    the module that holds the attribute is outside the top-level package that defines the value. A module is hashed
-    by its name under the same condition. The attributes of a module that the function takes as a default argument
-    are hashed in the same way.
+    The text also holds the module attributes that the function reads, as `_fingerprint_module_attrs` folds them with
+    ``fold_named``. Some values are hashed by their content. These are data, a dispatcher, a @vectorize function, a
+    plain Python function such as a @register_jitable helper, a cres value, an ExternalFunction and a ctypes function
+    pointer. Other values are hashed by module and name. These are a NumPy function, a builtin function, and a function
+    or a class of NumPy, numba, numbox or the standard library. An attribute of a module in the value's own top-level
+    package that the function reads directly, as in ``math.sin(x)``, adds nothing while it is the binding that names the
+    value. The attribute adds the name of the value under any other name. ``np.abs`` adds ``numpy.absolute``, and
+    ``math.sin`` adds ``math.cos`` after ``math.sin = math.cos``. A module is hashed by its name under the same
+    condition. A numba type or a NumPy dtype object is hashed by the type that it stands for. One that a module of
+    NumPy, numba, numbox or the standard library holds is hashed only if the function reads it directly on that module.
+    The attributes of a module that the function takes as a default argument are hashed in the same way, except that a
+    read on such a module is never a direct read.
 
     A dispatcher or a @vectorize formula adds its target options, its ``locals`` and the signatures that it was declared
-    with. A dispatcher or a @vectorize function that the formula calls adds them as well. Builtins are not among a
-    function's globals, so they are not hashed, and a class of any other package is not hashed. A value that a module
-    provides only through a module-level ``__getattr__`` (PEP 562) is not hashed either, because resolving it would run
-    the ``__getattr__`` of unrelated modules at every compilation. After a change of such a value, numba loads the
-    cached kernel until the user deletes its cache files.
+    with. A dispatcher or a @vectorize function that the formula calls adds them as well. A name that the function's
+    globals lack and that numba reads on the ``builtins`` module, such as ``abs``, is hashed as an attribute that the
+    function reads directly on that module. ``abs`` therefore adds nothing until a program assigns to ``builtins.abs``.
+    A class of any other package is not hashed. A value that a module provides only through a module-level
+    ``__getattr__`` (PEP 562) is hashed only if the function reads it directly on the module. Reading every such name
+    would run the ``__getattr__`` of unrelated modules at every compilation. numba loads the cached kernel after a
+    change of such a value that the function reads in another way, until the user deletes the kernel's cache files.
 
     If the formula has no Python function, or reads a value without a canonical form, the text names the object by its
     id, and the second value is False. The kernel then compiles in every process, and numba never loads it from a cache.
@@ -88,9 +94,11 @@ def _formula_fingerprint(formula) -> tuple[str, bool]:
     the formula reads it as a global or through a module attribute. A @guvectorize function, a @stencil function and an
     @intrinsic never have a canonical form, so they have that effect as well. A function, a dispatcher or an @intrinsic
     of NumPy, numba, numbox or the standard library that its module holds under its own name is the exception. numbox
-    hashes it by module and name when the formula reads it through a module attribute, and the kernel stays cached.
-    numbox hashes a @cfunc formula, but the second value is False as well: the kernel calls it at an address that
-    differs from process to process, and numba cannot cache that.
+    hashes it by module and name when the formula reads it through a module attribute, and the kernel stays cached. A
+    function or a class of one of these libraries that its module does not hold under its own name has no canonical form
+    either. This is the case after ``math.sin, math.cos = math.cos, math.sin``. A formula that reads such a value
+    directly on a module leaves the kernel uncached. numbox hashes a @cfunc formula, but the second value is False as
+    well: the kernel calls it at an address that differs from process to process, and numba cannot cache that.
     """
     # A dispatcher stores its Python function in py_func, and a @vectorize or @cfunc function in __wrapped__. A cres
     # function has neither, so it reaches the id branch below and leaves the kernel uncached, although _canon_value
@@ -151,7 +159,8 @@ def _references_self_cached(value, seen: set[int]) -> bool:
 
     A formula reaches such a dispatcher through a call, a default argument, a closure variable, a global, a module
     attribute, or a container of these. The kernel then links the dispatcher's code, which can be stale, and the
-    digest cannot make numba refresh the dispatcher's cache. The walk follows the channels that `_canon_value`
+    digest cannot make numba refresh the dispatcher's cache. A global is a name that the function's globals hold or,
+    if they do not hold it, a name that the ``builtins`` module holds. The walk follows the channels that `_canon_value`
     follows when it computes the digest. If the walk skipped one of those channels, numba could cache a kernel that
     links a dispatcher's stale code. The walk differs in three places. It reads only the values of a dict, not its
     keys. It stops at a cres function. It walks a module that the function reads as a global, and not a module that
@@ -181,10 +190,11 @@ def _references_self_cached(value, seen: set[int]) -> bool:
         if _references_self_cached(default, seen):
             return True
     referenced = _referenced_global_names(func.__code__)
-    for name in referenced:
-        if name not in func.__globals__:
-            continue
-        gval = func.__globals__[name]
+    # numba reads a name that the function's globals lack on the builtins module, and the digest folds what it finds
+    # there, so the walk reads such a name there as well.
+    reached = _read_through_builtins(func, _loaded_global_names(func.__code__))
+    reached.update((name, func.__globals__[name]) for name in referenced if name in func.__globals__)
+    for gval in reached.values():
         if isinstance(gval, ModuleType):
             # numba links a dispatcher reached as a module attribute, such as helpers.helper(x), possibly through a
             # chain of modules, as it links a global one.

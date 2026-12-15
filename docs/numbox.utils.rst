@@ -301,23 +301,33 @@ its module and name, and from the signature and the options passed to ``cres``. 
 warning under :ref:`Caching <proxy_caching>` and describes strict mode there.
 
 ``twice`` always calls the function that ``checked_sqrt`` names. If a second ``cres`` function in the process computes
-the same alias, numbox registers it under a name of its own. That happens after a module reload, when a function that
-calls ``cres`` runs twice with equal arguments, when one function is passed to ``cres`` twice with the same signature
-and options, and for two functions that differ only in a value that the alias leaves out, such as a captured ufunc or
-``math`` function. In a process where two functions share an alias, numbox does not load a cached caller that holds
-either as a constant, and numba compiles that caller again with the same warning. The proxy page explains the rule under
-:ref:`If two functions share an alias <proxy_shared_alias>`. If such a function is passed as an argument instead, in the
-way that ``apply`` takes it in the example above, the caller's cache entry loads in every process.
+the same alias, numbox registers it under a name of its own. Two ``cres`` functions compute one alias in four cases. The
+first three are a module reload, a function that calls ``cres`` and runs twice with equal arguments, and one function
+that is passed to ``cres`` twice with the same signature and options. The fourth is two functions that differ only in a
+value that the alias leaves out, such as a class of your own. In a process where two functions share an alias, numbox
+does not load a cached caller that holds either as a constant, and numba compiles that caller again with the same
+warning. The proxy page explains the rule under :ref:`If two functions share an alias <proxy_shared_alias>`. If such a
+function is passed as an argument instead, in the way that ``apply`` takes it in the example above, the caller's cache
+entry loads in every process.
 
-A cache entry that numbox 0.7.9 or earlier wrote for a caller such as ``twice`` holds a copy of the body and names no
-alias, so the check does not cover it. Delete such an entry once after the upgrade, as the proxy page explains under
-:ref:`holding the function as a module-level constant <proxy_module_level_constant>`.
+If the global that ``twice`` reads holds another function in a later run, numba compiles ``twice`` again, and numbox
+warns. The other function can be a ``cres`` function or a function that is not a numbox function, such as an ``@njit``
+function. The proxy page describes the record that numbox keeps for this under
+:ref:`If a global holds another function in a later run <proxy_rebound_global>`.
 
-Delete the cache files of ``twice`` before a downgrade to numbox 0.7.9 or earlier as well. A cache entry that a later
-release wrote refers to the alias, and the older release does not register it. If the process imports
-``numbox.core.proxy.proxy``, as every use of a numbox binding does, the older release discards the entry with a
-warning and compiles ``twice`` again. In any other process, numba loads the entry, and the process ends in a
-segmentation fault without a message.
+numba compiles a cached caller such as ``twice`` once more in the first run after an upgrade from numbox 0.7.10 or
+earlier, and numbox warns once for each of the caller's cache entries. The proxy page gives the reason, and the one case
+in which you must delete the cache files yourself, under :ref:`After an upgrade from, or a downgrade to, numbox 0.7.10
+or earlier <proxy_after_0_7_10>`.
+
+After a downgrade, an earlier release does not find a cache entry that a release after numbox 0.7.10 wrote while the
+global held a ``cres`` function. It does find an entry that was written while the global held a function that is not a
+numbox function, and it loads that entry whatever the global holds now. Delete the cache files of ``twice`` before the
+downgrade if the global has held both kinds of function. Also delete them before a downgrade from numbox 0.7.10 to
+numbox 0.7.9 or earlier. A cache entry that numbox 0.7.10 wrote refers to the alias, and the older release does not
+register it. If the process imports ``numbox.core.proxy.proxy``, as every use of a numbox binding does, the older
+release discards the entry with a warning and compiles ``twice`` again. In any other process, numba loads the entry, and
+the process ends in a segmentation fault without a message.
 
 Only a value that ``cres`` or ``@proxy`` made has an alias. A ``DeriveWAP`` that you construct from a compile result,
 or that :func:`~numbox.utils.derive_wap.rewrap_derive` returns, has none. For such a value held as a constant, numbox
@@ -488,10 +498,20 @@ is hashed together with the options it compiles under:
     fast = digest("state", [njit(fastmath=True)(plus_one)])
     print(fast == digest("state", [njit(plus_one)]))   # False: the options differ
 
-For a Python function or a dispatcher, the hash is the same in every process. ``digest`` computes a weaker fingerprint
-for a function that reads `a value without a fingerprint <When a function reads a value without a fingerprint_>`_. The
-SQLite registrations then do not detect some edits, as explained
-`below <If a SQLite function keeps returning old results_>`_.
+For a Python function, a dispatcher or a ``@vectorize`` function, the hash is the same in every process. ``digest``
+computes a weaker fingerprint for a function that reads
+`a value without a fingerprint <When a function reads a value without a fingerprint_>`_. The SQLite registrations then
+do not detect some edits, as explained `below <If a SQLite function keeps returning old results_>`_.
+
+.. _utils_weaker_fingerprint_in_a_worker:
+
+The weaker fingerprint can differ between two processes of one program. It describes a function, a tuple, a list or a
+dict that it reaches a second time by a reference to the first place, so it depends on which reads reach one object.
+numba pickles a jitted function together with the values that the function reads by a bare name. A worker process that
+receives a jitted function therefore holds a copy of each of those values. If the function also reaches one of them in
+another way, such as through a module, the worker reaches two objects where the program reaches one. The worker then
+computes another digest than the program. A SQLite registration in the worker compiles its callbacks once more, under
+another anchor.
 
 If the digest differs in every process
 ''''''''''''''''''''''''''''''''''''''
@@ -519,45 +539,145 @@ the body of a ``@proxy`` function, and ``digest`` does so for the callbacks of t
 is a text that describes a function. numbox hashes it into the name of the generated code, so a new fingerprint produces
 new code, which is compiled again. The fingerprint of a function is built from:
 
-- its module and qualified name;
+- its module and qualified name. The module of the main script is ``__main__``, even in a worker process that
+  ``multiprocessing`` starts with ``spawn``, which imports the script as ``__mp_main__``;
 - its bytecode, its literals, the names it uses, the names of its parameters and how many of them are positional-only,
   and the same for each function or comprehension defined inside it;
 - the position of each of its parameters that a function defined inside it reads;
 - its default values and the values in its closure;
 - the value of each global that it reads by name;
+- the value that the ``builtins`` module holds under a name that the function reads and that its module does not
+  define, such as ``abs`` in ``abs(x)``. The rules for a module attribute apply to the value. A function or a class
+  that ``builtins`` holds under the value's own name, such as ``abs`` or ``len``, adds nothing, and ``abs`` adds
+  ``math.sin`` after a program has run ``builtins.abs = math.sin``;
+- for each named tuple among these values, the names of its fields besides its elements. numba compiles ``cfg.a`` to a
+  read of the element at the position of ``a``, so two tuples whose classes order the fields differently have two
+  fingerprints;
 - the value of each module attribute that it reads, such as ``cfg.SCALE``, when the value is a number, a string,
-  an array or another kind of data, or a dispatcher;
-- each function or class that it reads as a module attribute, as in ``helpers.op(x)``. Only the fingerprint of a struct
-  method, a formula, a derive and a ``digest`` has this item. The alias of a ``@proxy`` or ``cres`` function leaves it
-  out. The item holds one of two things:
+  an array, an enum class or another kind of data, or a dispatcher;
+- each function or class that it reads as a module attribute, as in ``helpers.op(x)``. The item holds one of two
+  things:
 
   - the function's own fingerprint, for a function that numba compiles from the function's own content. These are a
     Python function, such as a ``@register_jitable`` helper, a ``cres`` function, a numba ``ExternalFunction`` and a
     ctypes function pointer;
   - the module and name, such as ``numpy.sum``, for a function or a class that numba compiles from an implementation
     of its own. These are a builtin function, a NumPy ufunc, and a function or a class of NumPy, numba, numbox or
-    the standard library. The value has a name if its module provides it under the value's own name. The name is
-    included only if the module that holds the attribute is outside the value's own top-level package, so
-    ``numpy.sum`` read as ``np.sum`` adds nothing, and ``numpy.sum`` read as ``helpers.op`` adds its name. The name of
-    a module that an attribute holds is included in the same way, such as ``math`` read as ``helpers.lib``;
+    the standard library. The value has a name if its module provides it under the value's own name. ``numpy.sum``
+    read as ``helpers.op`` adds its name. A value that the function reads directly on a module of the value's own
+    top-level package adds nothing while that module holds it under the value's own name, so ``numpy.sum`` read as
+    ``np.sum`` adds nothing. Under any other name, it adds the name of the value. ``np.abs`` adds ``numpy.absolute``,
+    the name of the ufunc that NumPy holds as ``abs``, and ``math.sin`` adds ``math.cos`` after a program has run
+    ``math.sin = math.cos``. The name of a module that an attribute holds is included in the same way, such as
+    ``math`` read as ``helpers.lib``, and ``numba.core.types``, the module that numba holds as ``numba.types``;
 
 - the type that a numba type or a NumPy dtype object stands for, for each one that it reads as a module attribute,
   as in ``helpers.T(x)`` where ``helpers.T`` holds ``numba.float32`` or ``np.dtype("float32")``. A type that a module
-  of NumPy, numba, numbox or the standard library holds, such as ``numba.float64`` read through ``numba``, adds
-  nothing. The fingerprints that have the item above have this one;
+  of NumPy, numba, numbox or the standard library holds is included if the function reads it directly on that module,
+  as in ``numba.float64(x)``;
 - the same for each attribute that it reads through a module among its default arguments, as in
-  ``def f(x, m=helpers)``, in the fingerprints that have the two items above;
+  ``def f(x, m=helpers)``;
 - for each function or dispatcher among these values, that function's own fingerprint, and the options that a dispatcher
-  compiles under. The fingerprint of a struct method, a formula and a derive also holds the ``locals`` of a dispatcher,
-  the names of the dispatcher's variables when it has ``locals``, and the signatures that it was declared with. The
-  fingerprint that ``digest`` computes for a callback holds them in some cases only.
+  compiles under. For a ``cres`` function, it holds the signature and the options that the function was compiled with.
+  For a ``@register_jitable`` function, it holds the options that ``@register_jitable`` was given. The fingerprint of a
+  struct method, a formula, a derive and the body of a ``@proxy`` or ``cres`` function also holds the ``locals`` of a
+  dispatcher or of a ``cres`` function, the names of its variables when it has ``locals``, the signatures that a
+  dispatcher was declared with, and the identity of a ``@vectorize`` function. It also holds the name and the module of
+  the pipeline class of a dispatcher that compiles with a ``pipeline_class`` other than numba's default. The fingerprint
+  that ``digest`` computes for a callback holds them too. The weaker fingerprint holds each of them that has a text.
 
-The fingerprint leaves out a class of your own, such as a jitclass, that the function reads as a module attribute. A
-struct method, a formula or a derive that reads an ``@intrinsic`` of your own that way has no fingerprint, as the next
-section explains. A fingerprint never holds the implementation of an ``@overload``.
+The fingerprint leaves out a class of your own, such as a jitclass or a named tuple, that the function reads as a module
+attribute, as in ``helpers.Pair(x, y)``. It also leaves out data without a fingerprint that the function reads as a
+module attribute, such as a tuple of numba types read as ``helpers.TYPES``. A change to such a class or to such data
+does not change the fingerprint. Delete the cache files of the code that depends on it after it changes. An enum class
+is the exception: the fingerprint holds the names and the values of its members, because numba compiles the value of a
+member into the code. It does not identify the class, so two enum classes with the same name and the same members have
+one fingerprint. A tuple or an enum that holds a function is not left out either, such as a tuple of jitted functions
+read as ``helpers.OPS``. A struct method, a formula or a derive that reads such a tuple or enum without a fingerprint as
+a module attribute has no fingerprint. Neither does one that reads an ``@intrinsic`` of your own that way. The next
+section explains both cases. A fingerprint never holds the implementation of an ``@overload``. It holds none of the
+options of a ``@register_jitable`` function if one of them has no fingerprint, such as a function passed as ``inline``.
+It holds the name of a pipeline class and none of its code, so an edit to the class does not change the fingerprint.
+
+The fingerprint finds a module attribute by its name in the code of the function that reads the module. It therefore
+leaves out an attribute in two cases. In the first, the function reads the attribute only with ``getattr`` or
+``hasattr``, as in ``getattr(config, "SCALE")``. In the second, the function passes the module to another function as
+an argument, as in ``scale(config, x)``. That function reads the attribute on its parameter, as in ``m.SCALE``. numba
+compiles both reads as it compiles ``config.SCALE``. Read the attribute directly on the module, as ``config.SCALE``.
+Otherwise, delete the cache files of the code that depends on the attribute after the attribute changes.
+
+The fingerprint from which numbox computes the alias of a ``@proxy`` function or of a ``cres`` function holds more
+values. It also holds some values that the function reads by a bare name: in a global, a closure variable or a default,
+of the function or of a function that it calls. These values are a builtin function, a NumPy ufunc, a numba type, an
+``@intrinsic`` of numba or numbox, and a function or a class of NumPy, numba, numbox or the standard library. The
+fingerprint holds the module and name of such a value, or the type that it stands for, as it does for a module
+attribute. Two such functions that differ only in ``K = math.sin`` and ``K = math.cos`` therefore have two aliases. For
+a struct method, a formula, a derive and a ``digest`` callback, such a value in one of those places has no fingerprint,
+as the next section explains.
 
 numbox reads these values when it computes the fingerprint. A program that rebinds one of them later in the same
 process, before numba compiles the code, caches code that the fingerprint does not describe.
+
+A fingerprint describes a tuple, a list, a set or a dict by the fingerprints of the values in it. If that description is
+longer than 72 characters, the fingerprint holds the SHA-256 of the description instead. A container that many
+containers share therefore adds at most 72 characters at each place that holds it. Without the hash, the fingerprint
+would hold the content of the container once for each path that leads to it. numbox also does not compute the
+description of a container once for each path that leads to it through other containers. Forty tuples, each of which
+holds the one before it twice, have 2**40 paths to the first. The time for a function that reads the last of them grows
+with the number of tuples, not with the number of paths. numbox describes a function, an enum class and an enum member
+again each time that it meets one: a function together with the containers that it reads, and an enum class together
+with the values of its members. A tuple that holds one function twice, where that function reads the next such tuple,
+therefore doubles the time with each level. numbox also computes the description of some containers once for each place
+that holds them when it computes the alias of a ``@proxy`` or ``cres`` function. These are the containers from which it
+reaches an enum class, an enum member or an array whose address numba compiles, directly or through a function in the
+container. Two equal containers have the same description, whether they are one object or two.
+
+A fingerprint describes a number or a string by its ``repr``. ``repr`` writes every NaN as ``nan``, and numba compiles
+the sign and the payload of a NaN into the code. The description of a ``float`` or a ``complex`` with a NaN therefore
+also holds its bits, unless every NaN in it has the bits of ``float("nan")``. A fingerprint describes a member of an
+enum by the qualified name of its class, the name of the member and its ``value``. A member of an ``IntEnum``, an
+``IntFlag`` or a ``StrEnum`` is also a number or a string, and its description holds that number or string as well.
+numba compiles a member of an ``IntEnum`` by its ``value``, and a member of a ``StrEnum`` as the string that it is. The
+description does not use the ``repr`` of a member. A class decorated with ``enum.global_enum`` writes a member as its
+module and its name, without the value. The description does not identify the class of the member. Two members with the
+same name and the same values, in two classes with the same qualified name, have one description.
+
+A fingerprint describes a NumPy array by its dtype, its shape and a hash of its values. numba also compiles the strides
+and the memory order of an array that a function reads in a global. The description therefore also holds the strides of
+an array, unless they are the strides of a C-ordered array of that shape. A C-ordered array that NumPy creates has those
+strides if it has elements, and its description then holds no strides. A Fortran-ordered array, a transposed
+array, a slice with a step, a reversed array, a broadcast array and a view with a dimension that NumPy added, such as
+``v[None, :]`` or ``np.atleast_2d(v)``, can have other strides. An array without elements can also have other strides.
+numbox hashes a copy of the values of an array. A fingerprint therefore takes time and memory in proportion to the
+number of elements of the array. That also holds for a view that repeats a few values, such as the result of
+``np.broadcast_to``. The description holds the values of an array and not its address. numba compiles the address of an
+array that is neither C- nor Fortran-contiguous or that has more than 10**6 bytes, and a function that reads such an
+array reads the values that the array holds when the function runs. numba does not cache a function that holds such an
+address. numbox compares such arrays between two ``@proxy`` bodies with one alias (:ref:`If numbox warns of an alias
+collision <proxy_alias_collision>`).
+
+The strides of an array can differ between two processes of one program. A worker process that receives a jitted
+function by ``pickle`` can also receive a copy of an array that the function reads by a bare name. ``pickle`` does not
+keep the strides of every array, so the copy can have other strides than the array has in the program. numba compiles
+the strides of the copy in the worker, and the worker then computes another fingerprint for the function than the
+program computes.
+
+A fingerprint does not describe whether an array is read-only. numba compiles that flag for an array that a function
+reads in some ways, for example through an attribute of a module. An edit to the flag alone does not change a
+fingerprint, and a cached function can keep the code that numba compiled before the edit. Delete the cache files of the
+code that reads such an array after an edit to the flag alone. Two ``@proxy`` bodies that differ only in that flag of an
+array compute the same alias. numbox does not compare the flag between two such bodies, so a caller of one body can run
+the code of the other.
+
+A fingerprint describes data. It does not describe the code of a class. numba can call a method of a class while it
+compiles a function that reads an instance of the class in a global. For example, it evaluates the condition ``X == 3``
+of a branch with the ``__eq__`` of the class of ``X``. An edit to a method of an enum class therefore does not change
+the fingerprint. Neither does an edit to a method of a class of your own that inherits from ``int``, ``float``,
+``complex`` or ``str``. An instance of such a class that is not an enum member is described by its ``repr``. Two such
+instances with one ``repr`` have one fingerprint, even if numba compiles two numbers for them. Delete the cache files of
+the code that reads such an instance after an edit that the ``repr`` does not show. numbox reads the ``name`` and the
+``value`` of an enum member to describe the member. A class can define either as a property. numbox does not catch an
+error that such a property raises: the call that needs the fingerprint raises it.
 
 An edit to any of these changes the fingerprint. Such edits include those that leave numba's own key unchanged: a new
 literal or default value, a renamed attribute or global, and a new value of a global. Renaming a local variable does not
@@ -599,19 +719,25 @@ When a function reads a value without a fingerprint
 
 Some values have no form that means the same thing in another process, so numbox cannot fingerprint them. The ones that
 jitted code reads most often are a numba type used as a global, such as ``float64`` or ``intp``, numba's ``prange`` and
-a class, such as ``np.float64``. A NumPy dtype object, such as ``np.dtype("float64")``, has one. A builtin function
-imported by name, such as ``sqrt`` after ``from math import sqrt``, has none, and neither has an ``@intrinsic``, a
-``@guvectorize`` function or a ``@stencil`` function. No jitted helper of ``numbox.utils.lowlevel``, such as
-``array_data_p``, ``load_at``, ``store_at`` or ``get_str_from_p_as_int``, has a fingerprint. numbox's bindings, such as
-``strlen``, do, so a function that calls a binding keeps its fingerprint. A jitted function that reads a value without a
-fingerprint has none itself. A struct method, a formula or a derive that calls a jitted function without a fingerprint
-has none either, whether it imports the function by name or calls it through a module, as in ``helpers.step(x)``. The
-jitted helpers of numbox and the intrinsics of numba and numbox are the exception, if their module holds them under
-their own name: when they are called through their module, as in ``lowlevel.array_data_p(a)`` or
-``clock.monotonic_ns()``, the caller keeps its fingerprint.
-A struct method, a formula or a derive also has no fingerprint if it reads, through a module attribute, a numba type
-that names an object of the process by its address, such as the type of a jitclass instance. The same holds if it
-calls a dispatcher that was declared with such a type.
+a class, such as ``np.float64``. A NumPy dtype object, such as ``np.dtype("float64")``, has one, and so has an enum
+class. A builtin function imported by name, such as ``sqrt`` after ``from math import sqrt``, has none, and neither has
+an ``@intrinsic``, a ``@guvectorize`` function or a ``@stencil`` function. No jitted helper of
+``numbox.utils.lowlevel``, such as ``array_data_p``, ``load_at``, ``store_at`` or ``get_str_from_p_as_int``, has a
+fingerprint. numbox's bindings, such as ``strlen``, do, so a function that calls a binding keeps its fingerprint. A
+jitted function that reads a value without a fingerprint has none itself. A struct method, a formula or a derive that
+calls a jitted function without a fingerprint has none either. It can import the function by name, call it through a
+module, as in ``helpers.step(x)``, or take it from a tuple or an enum member that a module holds, as in
+``helpers.OPS[0](x)``. The jitted helpers of numbox and the intrinsics of numba and numbox are the exception, if their
+module holds them under their own name: when they are called through their module, as in ``lowlevel.array_data_p(a)`` or
+``clock.monotonic_ns()``, the caller keeps its fingerprint. A struct method, a formula or a derive also has no
+fingerprint if it reads, through a module attribute, a numba type that names an object of the process by its address,
+such as the type of a jitclass instance. The same holds if it calls a dispatcher that was declared with such a type. A
+builtin function, a NumPy ufunc, and a function or a class of NumPy, numba, numbox or the standard library has no
+fingerprint while its own module does not hold it under its own name. This is the case after a program has exchanged two
+names, as in ``math.sin, math.cos = math.cos, math.sin``. A struct method, a formula or a derive that reads such a value
+directly on a module, as in ``math.sin(x)``, then has none either. ``digest`` computes the weaker fingerprint for a
+callback of that shape, which holds the name of the value's type in place of the value. The digest therefore changes
+with the exchange.
 
 When a struct method, a ``compile_kernel`` formula or a derive reads such a value, numbox cannot distinguish one version
 of the function from another. The code that depends on the function then compiles without an on-disk cache: it compiles
@@ -619,49 +745,84 @@ again in every process and never runs a stale version, and numbox gives no warni
 find out whether it compiles without a cache. A struct that compiles without a cache has none named after its anchor. To
 keep such a struct cached, do not import a value that never changes, such as a numba type or a builtin function, by
 name. Reach it through its module instead, as in ``math.sqrt`` after ``import math`` or ``numba.float64`` after
-``import numba``. The fingerprint leaves out a type that a module of numba holds, and a builtin function that its own
-module holds, so the method then reads no value without a fingerprint, and it has a fingerprint of its own.
+``import numba``. A type that the method reads on a module of numba has a fingerprint, and a builtin function that the
+method reads on the function's own module adds nothing. The method then reads no value without a fingerprint, and it
+has a fingerprint of its own.
 
 numbox finds the module attributes that a function reads by their names. It looks up every attribute name in the
 function's code, such as ``sum`` in ``values.sum()``, in each module that the function uses. A function that calls
 ``values.sum()`` and reads ``helpers.SCALE`` therefore folds ``helpers.sum`` as well, if that module has an attribute
-named ``sum``. The fingerprint then changes with a value that the function never reads, and the function has no
-fingerprint if that value has none.
+named ``sum``. The fingerprint then changes with a value that the function never reads. If that value is a function
+without a fingerprint, the function has none either.
 
-The fingerprint leaves out a value that a module provides only through a module-level ``__getattr__``. A change to such
-a value therefore does not change the fingerprint. Delete the cache files of the code that depends on such a value after
-it changes. For a ``@proxy`` function, numbox computes from such a fingerprint the name under which callers reach the
-compiled body. The proxy page explains what happens when the body reads a value without a fingerprint
-(:ref:`if numbox warns of an alias collision <proxy_alias_collision>`).
+A module of NumPy, numba, numbox or the standard library differs in two ways. First, numbox enters another module from
+such a module only under a name that the function uses as an attribute name, as ``linalg`` in ``np.linalg.norm(x)``. A
+library holds some of its submodules only after it has loaded them, and numba loads some of its own when it first
+compiles a function. One of them holds NumPy as ``np``. A function that calls ``np.linalg.norm(x)`` after
+``import numpy as np`` loads ``np`` as a global and reads no attribute of that name. A fingerprint that followed that
+name from a module of numba would depend on what the process has run before. numbox still follows a name that the
+function reads as an attribute of another object, so the fingerprint of such a function can differ between two such
+processes. Its code is then cached once for each fingerprint. Second, a program can assign to a name of such a module,
+as in ``math.sin = math.cos``. numbox detects the assignment only for a function that reads the name directly on the
+module, as in ``math.sin(x)``. The fingerprint leaves out the assignment for a function that reads the name in another
+way, for example after it has stored the module in a local variable, or on a module that it takes as a default argument,
+as in ``def f(x, m=math)``. Delete the cache files of the code that depends on such a name if a program starts or stops
+assigning to it.
+
+Data that such a module holds follows the rule for a module of your own: numbox includes it under every attribute name
+in the function's code. ``time.timezone`` is in the fingerprint of a function that reads ``m.timezone`` after
+``m = time``, and numba compiles that value into the code. A function that reads ``sys.maxsize`` and the ``flags`` of an
+array therefore has ``sys.flags``, the flags of the interpreter, in its fingerprint. Such a function is compiled once
+more in a process that was started with other flags, for example with ``PYTHONHASHSEED=0``.
+
+A module that defines a module-level ``__getattr__`` is the exception. Such a module can store an attribute when the
+attribute is first read, so what it holds depends on what the process has run before. NumPy is such a module. numbox
+folds only the attributes of such a module that the function reads directly on it, as in ``pkg.SCALE * x``. It reads
+them as numba does when it compiles the function, so the ``__getattr__`` runs for an attribute that the module does not
+hold yet. The fingerprint leaves out a value that the function reads on such a module in another way, for example after
+it has stored the module in a local variable. A change to such a value does not change the fingerprint. Delete the cache
+files of the code that depends on such a value after it changes. For a ``@proxy`` function, numbox computes from the
+fingerprint the name under which callers reach the compiled body. That fingerprint holds more of these values, as the
+list above says. It also holds what a function without a fingerprint reads, if the body calls that function. Such a
+function can be the kernel of a ``@guvectorize`` or ``@stencil`` function, or a method of a jitclass. The proxy page
+explains what happens when the body reads a value that this fingerprint still leaves out (:ref:`if numbox warns of an
+alias collision <proxy_alias_collision>`).
 
 If a SQLite function keeps returning old results
 ''''''''''''''''''''''''''''''''''''''''''''''''
 
 A SQLite aggregate, window or table-valued function can keep running code compiled from an earlier version of its
 callbacks. This happens when a callback reads a value without a fingerprint: ``digest`` then computes a weaker
-fingerprint for the callback. The weaker fingerprint still covers the callback's code and the values of the globals it
-reads by name. It puts the name of each value's type in place of a value without a fingerprint, though, and it leaves
-out every module attribute. An ``@intrinsic`` of your own is the exception: the weaker fingerprint covers the function
-that the decorator wraps in the same way, so two intrinsics that a factory makes over different values with a
-fingerprint, such as two numbers, give two anchors. Two intrinsics that it makes over two numba types, such as
-``float32`` and ``float64``, share one anchor, because a numba type has no fingerprint, and the second of them in a
-process runs the code compiled for the first. A callback that calls the intrinsic through a jitted function that the
-factory makes shares one anchor too, because such a jitted function has no fingerprint and gets a placeholder. Two
-intrinsics also share one anchor if their definition calls a helper function without a fingerprint that holds the
-number, such as a codegen helper that reads ``int64`` by its bare name. A later change to a value without a fingerprint,
-or to a module attribute that the callback reads, therefore leaves the anchor's name unchanged. The registration then
-loads the code compiled before the change, and numbox gives no warning.
+fingerprint for the callback. The weaker fingerprint still covers the callback's code, the values of the globals it
+reads by name and the values it reads as module attributes, such as ``config.SCALE`` or ``helpers.op``. It covers a
+function without a fingerprint that the callback calls in the same way as the callback: by the function's code and by
+the values that the function reads. Such a function can be a Python function, a jitted function, a ``@vectorize``
+function or a ``cres`` function. The callback can read it by name, in a tuple, in the value of an enum member or as a
+module attribute, as in ``helpers.step(x)``. Such a function can also be the kernel of a ``@guvectorize`` or
+``@stencil`` function, a method of a jitclass that the callback reads by name, or the function that the decorator of an
+``@intrinsic`` of your own wraps. The weaker fingerprint also covers such a function in a list or a dict. numba compiles
+no read of either, but the function of an ``@intrinsic`` can take a function from a table of implementations while numba
+compiles and compile it into the callback. The weaker fingerprint covers a dict only if every key of the dict has a
+fingerprint and no two keys have the same one, as in a dict whose keys are strings. It then takes the items in the order
+of the fingerprints of their keys, which is the same in every process. An edit to a function that the weaker fingerprint
+covers therefore gives the registration a new anchor, and numba compiles the callbacks again.
 
-A callback that calls a helper without a fingerprint through a module, as in ``helpers.step(x)``, can also keep running
-old code. A struct method, a formula or a derive that does so compiles without a cache. A SQLite registration stays
-cached, and ``digest`` computes for the callback the fingerprint that the alias of a ``@proxy`` function has. That
-fingerprint holds the data that the callback reads as module attributes, such as ``config.SCALE``, and each dispatcher
-among them that has a fingerprint. It leaves out every other function, class and type that the callback reads as a
-module attribute, and the helper is one of them. It also leaves out the declared types of every dispatcher, the
-callback's own included. A change to such a function, class or type leaves the anchor's name unchanged. An
-``@intrinsic`` of your own that the callback calls through a module is the exception: ``digest`` leaves only the
-intrinsic out and keeps the rest of the callback's full fingerprint. An edit to the intrinsic then leaves the anchor's
-name unchanged.
+The weaker fingerprint puts the name of the value's type in place of every other value without a fingerprint, whether
+the callback or one of those functions reads it. A numba type that a function reads by a bare name is such a value, and
+so is an object of a class of your own. A set or a frozen set that holds a value without a fingerprint is such a value
+too, because a set has no order that is the same in every process. A dict that holds a value without a fingerprint is
+such a value as well, if one of its keys has no fingerprint or two of its keys have the same one. A dict whose keys are
+numba types is such a dict. These limits include a set of implementations that the function of an ``@intrinsic`` reads
+while numba compiles, and a table of implementations whose keys are numba types. Two intrinsics that a factory makes
+over different values with a fingerprint, such as two numbers, give two anchors. Two intrinsics that it makes over two
+numba types, such as ``float32`` and ``float64``, share one anchor, because a numba type has no fingerprint, and the
+second of them in a process runs the code compiled for the first. The weaker fingerprint leaves out a class of your own
+that a function reads as a module attribute, as the full fingerprint does. It holds no part of the fields of a jitclass
+or of the arguments of ``@guvectorize`` and ``@stencil``, such as the layout. A later change to such a value leaves the
+anchor's name unchanged. The registration then loads the code compiled before the change, and numbox gives no warning.
+
+A struct method, a formula or a derive that reads a value without a fingerprint compiles without a cache. A SQLite
+registration stays cached, so these limits apply to it.
 
 For a SQLite callback, the weaker fingerprint is the common case. A step callback receives the number of SQL arguments
 as ``argc`` and the address of SQLite's array of pointers to the argument values as ``argv_pp``, as the docstring of
@@ -670,11 +831,10 @@ as ``argc`` and the address of SQLite's array of pointers to the argument values
 ``@intrinsic``, before numba's ``carray`` makes an array of the address. ``digest`` therefore always computes the weaker
 fingerprint for a callback that reads its arguments this way.
 
-Read the values that a callback depends on as names in the callback's own module, as in ``from config import SCALE``,
-not as module attributes such as ``config.SCALE``, which the weaker fingerprint leaves out. This is the reverse of the
-advice for a full fingerprint, where reaching a value through its module keeps a struct cached. Delete the
-registration's anchor and its cache files after a change that the weaker fingerprint does not cover, such as an edit to
-a helper without a fingerprint. The anchor is ``numbox-sqlite-udaf/udaf_<name>_<digest>.py`` for an aggregate,
+The weaker fingerprint covers a value that the callback reads by name, as in ``from config import SCALE``, and a value
+that it reads as a module attribute, as in ``config.SCALE``, if the value has a fingerprint. Delete the registration's
+anchor and its cache files after a change that the weaker fingerprint does not cover, such as a change of a numba type
+that a callback reads by a bare name. The anchor is ``numbox-sqlite-udaf/udaf_<name>_<digest>.py`` for an aggregate,
 ``numbox-sqlite-udaf/wudaf_<name>_<digest>.py`` for a window function and ``numbox-sqlite-tvf/tvf_<name>_<digest>.py``
 for a table-valued function. Its cache files start with the same name
 (:ref:`where the generated code is written <utils_generated_code_location>`).
