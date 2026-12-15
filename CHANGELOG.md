@@ -8,317 +8,90 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- The alias of a `@proxy` function and of a `cres` function holds more of what the function reads. Besides data and
-  jitted functions, it now holds a builtin function, a NumPy ufunc, a numba type, an `@intrinsic` of numba or numbox,
-  and a function or a class of NumPy, numba, numbox or the standard library. It holds such a value if the function,
-  or a function that it calls, reads it through a module of your own, as in `helpers.op(x)`, or by a bare name, in a
-  global, a closure variable or a default. It also holds a NumPy dtype object that the function reads through such a
-  module.
-  For a `@guvectorize` function, a `@stencil` function and a jitclass that the function calls, it holds the code of the
-  kernel or of each method, and what that code reads. It still leaves out a class of your own, such as a named tuple.
-  It also leaves out the arguments of `@guvectorize` and of `@stencil`, such as the layout, `fastmath` and `cval`, and
-  the fields of a jitclass. The alias of a function that reads a value that the alias now holds therefore changes
-  with this release, and so does the alias of each of numbox's own bindings. numbox repairs
-  each cached `numba.njit` caller of such a function once, with a `StaleProxyCacheWarning`. A cached caller that is a
-  keyed function, such as another `@proxy` function, compiles once more without a warning, as it does after every
-  upgrade. A SQLite aggregate, window or table-valued function whose callback calls such a function gets a new anchor
-  and compiles once more. Two functions that capture two such values, such as two products of a factory over `numpy.sin`
-  and `numpy.cos`, no longer share an alias, so numbox no longer warns of an alias collision for them and their callers
-  stay cached.
-- The fingerprint of a function holds what a program assigned to a name of NumPy, numba, numbox, the standard library or
-  `builtins`, if the function reads the name directly, as in `math.sin(x)` or `abs(x)`. Such a read adds nothing while
-  the module holds the value under the value's own name. Three kinds of read therefore add to the fingerprint with this
-  release, without any assignment. The first is a function, a class or a module that a library holds under another name,
-  such as `np.abs`, which holds `numpy.absolute`, `np.random.normal`, and `numba.types`, which holds the module
-  `numba.core.types`. The second is a numba type that the function reads directly on a module of one of these libraries,
-  as in `numba.float64(x)`. The third applies only to the alias of a `@proxy` function or of a `cres` function: a value
-  without a fingerprint that the function reads directly on such a module, such as `numba.typed.List`. numbox records
-  such a value and compares the values of two functions that compute one alias. The alias of a `@proxy` function or of a
-  `cres` function with a read of one of the three kinds changes with this release, and numbox repairs its cached callers
-  as the first entry describes. A struct method, a `compile_kernel` formula or a derive with a read of the first two
-  kinds is compiled once more, and a SQLite aggregate, window or table-valued function whose callback has one gets a new
-  anchor. A `compile_kernel` kernel compiles without a cache if a formula calls a `cache=True` dispatcher that a program
-  assigned to a name of `builtins`, as it does for such a dispatcher in a global.
-- numbox reads only the attributes of a module with a module-level `__getattr__` that a function reads directly on the
-  module, as in `pkg.helper(x)`. It reads them as numba does when it compiles the function, so the `__getattr__` runs
-  for an attribute that the module does not hold yet. numbox does this when it computes the alias of a `@proxy`
-  function or of a `cres` function, and each time numba looks a cached function up. An import that the `__getattr__`
-  delays therefore also runs in a process that loads its callers from the cache. Before, numbox matched every
-  attribute name in the function's code against what such a module held. The alias of a function whose code uses the
-  name of such an attribute on another object therefore changes with this release.
-- The fingerprint of a function holds an enum class that the function reads by a bare name or as a module attribute:
-  the names and the values of the class's members. It holds a member of an enum by its name and value. Before, an
-  enum class had no fingerprint. The alias of a `@proxy` function or of a `cres` function that reads an enum class
-  therefore changes with this release. A struct method or a `compile_kernel` formula that reads an enum class by a
-  bare name is now cached, and so is a derive that captures one. A derive that reads a global of its module compiles
-  without a cache as before, and its graph maker is now cached if the global holds an enum class. A function that
-  reads the class as a module attribute is compiled once more.
-- The alias of a `@proxy` function or of a `cres` function changes with this release in three more cases. In the first,
-  the function reads a class of your own directly on a module, as in `helpers.Pair(x, y)`. Before, numbox left such a
-  class out. It now records the class, and it compares the classes of two functions that compute one alias. In the
-  second, the function calls a function without a fingerprint, or reads a tuple, a list, a dict or an enum member that
-  holds one. Before, the alias held no part of such a function. It now holds what that function reads. It does so for a
-  function in a dict only if every key of the dict has a fingerprint and no two keys have the same one, as in a dict
-  whose keys are strings. A dict whose keys are numba types is left out as before. In the third, the function calls an
-  `@intrinsic` of your own whose definition reads a value through a module, as in `config.SCALE`. The alias now holds
-  that value. numbox repairs each cached caller of a function with a new alias once, as the first entry describes. The
-  fingerprint of a struct method, a `compile_kernel` formula or a derive leaves out such a class as before, and so does
-  `digest`.
-- The fingerprint of a function holds the names of the fields of a named tuple that the function reads, besides the
-  elements of the tuple. It also holds the jit options and the `locals` that a `cres` function was compiled with, for
-  each `cres` function that the function reads. It holds the identity of a `@vectorize` function that has one, and the
-  options that `@register_jitable` was given for a function. It holds the name of the pipeline class of a jitted
-  function that compiles with a `pipeline_class` other than numba's default. The alias of a `@proxy` function or of a
-  `cres` function that reads one of these five therefore changes with this release, and numbox repairs its cached
-  callers as the first entry describes. A SQLite aggregate, window or table-valued function whose callback reads one of
-  them gets a new anchor and compiles once more.
-- numbox's part of numba's cache key holds the alias of the body of a `@proxy` function and of a `cres` function. The
-  key of the wrapper that numbox generates around a `@proxy` function holds the name through which the wrapper calls the
-  body. `explain_cache_key` returns the alias or the name under `"alias"` for those functions.
-- numbox ends the cache key of a function with a mark while the function's globals hold a `@proxy` function, a `cres`
-  function or an `.as_func`. The name of the function's module precedes the mark, so a program that runs a file as its
-  main script and a program that imports the file each keep an entry of their own. numbox adds both for every function
-  that numba caches, including a `numba.njit` function. In the first run after the upgrade, numba therefore compiles
-  each cached function of yours that calls or holds such a function once more. numbox issues one
-  `StaleProxyCacheWarning` for each of their cache entries that lies under numba's key alone, as the entries of a
-  `numba.njit` function do. A keyed function compiles again after every upgrade, without a warning. Under
-  `NUMBOX_PROXY_CACHE_STRICT`, that run raises `StaleProxyCacheError` in place of the warning: delete the cache files,
-  or run once without the variable. `explain_cache_key` returns `"holds_numbox_function": True` for a keyed function
-  whose key has the mark.
-- The weaker fingerprint that `digest` computes for a callback without a full fingerprint holds more of what the
-  callback reads. It holds the data, the functions and the types that the callback reads as module attributes. It holds
-  those that the definition of an `@intrinsic` of your own reads as well, if the callback calls the intrinsic. It
-  describes a function without a fingerprint that the callback calls by the function's code and by what the function
-  reads. Such a function can be the kernel of a `@guvectorize` or `@stencil` function or a method of a jitclass. A
-  jitted callback that was declared with a pipeline that is not a class, or with a `locals` type without a fingerprint,
-  has no full fingerprint, and `digest` computes the weaker one for it. The digest of a callback without a full
-  fingerprint can therefore change with this release. A SQLite aggregate, window or table-valued function with such a
-  callback then gets a new anchor and compiles once more. A set or a frozen set that holds a value without a fingerprint
-  gets only the name of its type, because a set has no order that is the same in every process. Before, the digest could
-  change with an edit to a function that such a set holds. That matters if code that runs while numba compiles reads the
-  set, as the definition of an `@intrinsic` can. The registration then keeps the code compiled before the edit. The
-  weaker fingerprint describes a function or a container that it reaches a second time by a reference to the first
-  place. A worker process that receives a jitted callback by pickle can therefore compute another digest than the
-  program, as the utils page explains.
-- `digest` computes the weaker fingerprint for a `@vectorize` function without a full fingerprint, as it does for a
-  jitted function. Before, it hashed a pickle of such a function in some cases, for example if the scalar function calls
-  an `@intrinsic` of your own by a bare name. The pickle changes when numba compiles a loop of the function, and it
-  differs between processes. The hash therefore changed with the first call and differed between processes. It is now
-  the same in every process. The limit of the weaker fingerprint applies to it: a change of a value that gets only the
-  name of its type there, such as a numba type that the scalar function reads by a bare name, leaves the hash unchanged.
-  A SQLite registration takes no `@vectorize` function as a callback, so no anchor changes with this entry.
-- The utils page, the variable page and the proxy page describe two reads of a module attribute that every fingerprint
-  leaves out. The first is a read with `getattr` or `hasattr`, as in `getattr(config, "SCALE")`. The second is a read on
-  a parameter, as `m.SCALE` in a function that takes the module as an argument. numba compiles both as it compiles
-  `config.SCALE`. Cached code that depends on such an attribute therefore stays in use after the attribute changes, as
-  it did before this release.
+- numbox ends the cache key of a function with a mark if the function's globals hold a `@proxy` function, a `cres`
+  function or an `.as_func`. It does so for every function that numba caches, including a `numba.njit` function. In the
+  first run after the upgrade, numba therefore compiles once more each of your cached functions that calls or holds
+  such a function. numbox issues one `StaleProxyCacheWarning` for each cache entry of those functions that lies under
+  numba's cache key alone. Under `NUMBOX_PROXY_CACHE_STRICT`, that run raises `StaleProxyCacheError` instead. To avoid
+  the error, delete the cache files or run once without `NUMBOX_PROXY_CACHE_STRICT`. The proxy page describes the
+  upgrade in the section "After an upgrade from, or a downgrade to, numbox 0.7.10 or earlier".
+- The fingerprint of a function now holds more of what the function reads, so the fingerprint can change with this
+  release. The alias of a `@proxy` or `cres` function and the digest of a SQLite callback then change too. A struct
+  method, a `compile_kernel` formula or a derive compiles once more when its fingerprint changes. A SQLite aggregate,
+  window or table-valued function gets a new anchor and compiles once more when the digest of one of its callbacks
+  changes. The utils page lists what a fingerprint holds and what it leaves out.
+- numbox reads an attribute of a module with a module-level `__getattr__` only if a function reads the attribute
+  directly on the module, as in `pkg.helper(x)`. numbox reads the attribute as numba does, so the `__getattr__` runs
+  for an attribute that the module does not hold yet. numbox reads the attribute when it computes the alias of a
+  `@proxy` or `cres` function, and each time numba looks up a cached function. A process that loads a function from the
+  cache therefore also runs an import that the `__getattr__` delays, if the function reads the attribute directly.
+- numbox's part of numba's cache key holds the alias of the body of a `@proxy` function and the alias of a `cres`
+  function. `explain_cache_key` returns the alias under `"alias"` for those functions. It returns
+  `"holds_numbox_function": True` for a keyed function whose key has the mark.
+- A set or a frozen set that holds a value without a fingerprint adds only the name of its own type to the weaker
+  fingerprint that `digest` computes. A SQLite registration therefore keeps its cached code after an edit to a function
+  in such a set. The cached code is stale only if the set is read while numba compiles, for example by the definition
+  of an `@intrinsic`. The utils page explains the limit.
 
 ### Fixed
 
-- A jitted caller of a `@proxy` function ran the body of another `@proxy` function if the two bodies had one source and
-  differed only in what an attribute of a module of your own held. The attribute can hold a function, a ufunc, a type,
-  or a class of NumPy, numba, numbox or the standard library. An example is `helpers.op(x)` with `helpers.op` bound to
-  `numpy.sin` for one body and to `numpy.cos` for the other. Both bodies computed one alias, and numbox pointed the
-  alias at the body that was decorated last. A body that calls an `@intrinsic` had the same defect for any value that it
-  read through such a module, including a number. Two bodies that call one `@intrinsic` of your own had the same defect
-  for a value that the definition of the intrinsic read through such a module. The alias leaves out a class of your own,
-  such as a named tuple that the bodies read as `helpers.K`. numbox now registers the second of two such bodies under a
-  name of its own, with an `AliasCollisionWarning`. It does the same if each body calls a helper of its own and only the
-  helpers read the class.
-- A `@proxy` body or a `cres` function compiled with `cache=True` ran the code of another such function if the two had
-  one source and differed only in a module attribute that the alias now holds. It also ran the code of an earlier run
-  after the attribute held another value. numba's cache key for the function holds neither the attribute nor the alias,
-  so numba loaded the code that it had cached first.
-- The alias and the cache entry of a cached `@proxy` function or `cres` function left out an enum class that the
-  function read. Two such functions that differed only in the enum class that a global or a module attribute held
-  therefore shared one entry, and the second ran the code that numba had compiled for the first. A cached function also
-  kept its code after a change to the value of a member of the class in another file. The alias now holds the name and
-  the members of the class, and does not identify the class. For two classes with the same name and the same members,
-  numbox compares the classes that two functions of one process read, as it compares the values that the alias leaves
-  out.
-- A jitted caller of a `@proxy` function read the array of another `@proxy` function if the two bodies had one source
-  and read two arrays with equal values whose addresses numba compiles. numba writes the values of an array that a
-  function reads in a global into the code if the array is C- or Fortran-contiguous and has at most 10**6 bytes. A
-  function that reads any other array holds the address of the array, and it reads the values that the array holds when
-  it runs. The alias holds the values of an array and no address. Both bodies therefore computed one alias, and numbox
-  pointed the alias at the body that was decorated last. numbox now compares such arrays between two bodies of one
-  process, as it compares enum classes, and registers the second body under a name of its own, with an
-  `AliasCollisionWarning`. A body that is registered again with the same array keeps its alias. A module reload creates
-  the arrays of the module again, so a body that reads such an array now causes the warning when its module is reloaded.
-  A `cres` function did not have the defect, because each `cres` function is registered under a name of its own.
-- Two cached `@proxy` functions or `cres` functions shared one alias and one cache entry if they differed only in a
-  value that they read by a bare name and that numba compiles by its identity. Such a value is a builtin function, a
-  ufunc, a numba type, or a function or a class of NumPy, numba, numbox or the standard library. An example is a body
-  that calls the global `K`, with `K` bound to `math.sin` for one function and to `math.cos` for the other. The second
-  ran the code that numba had compiled for the first, in the same process or in a later one. The same held if the value
-  was read by a function that each of the two calls. The alias now holds such a value, so each function has an alias and
-  a cache entry of its own.
-- Two `@proxy` functions or `cres` functions with one source shared one alias if a program assigned to a name of a
-  library between them and both read that name directly. Three assignments had this effect. The first is to a name of
-  NumPy, numba, numbox or the standard library that holds a function or a class of the same library, as in
-  `math.sin = math.cos` for a function that calls `math.sin(x)`. The second is to a name of such a module that holds a
-  numba type, as in `numba.int64 = numba.float64` for a function that calls `numba.int64(x)`. The third is to a name of
-  `builtins`, as in `builtins.abs = math.sin` for a function that calls `abs(x)`. A jitted caller of the first `@proxy`
-  function then ran the body of the second. With `cache=True`, a `@proxy` function or a `cres` function also ran the
-  code that another run had compiled while the name held another value. The alias now holds what such a name holds, so
-  each function has an alias and a cache entry of its own. A struct method, a `compile_kernel` formula, a derive and a
-  `digest` callback kept their cached code across such an assignment in the same way, and are now compiled again after
-  it. After two assignments that exchange two names, as in `math.sin, math.cos = math.cos, math.sin`, neither function
-  is held under its own name, and numbox has no name for either. A struct method, a `compile_kernel` formula or a derive
-  that reads one of the names directly then compiles without a cache. The alias and the digest then hold only the kind
-  of the value, and numbox compares the functions that two `@proxy` functions or `cres` functions of one process read if
-  both compute one alias. numbox still does not detect the assignment for a function that reads the name in another way,
-  for example on a module that it takes as a default argument, as in `def f(x, m=math)`.
-- The digest of a SQLite callback left out part of what the callback reads in four cases. In the first, the callback
-  calls a helper that reads a value without a fingerprint by a bare name, such as a numba type. The digest held only the
-  name of the helper's type in place of the helper, so a SQLite aggregate, window or table-valued function kept its
-  cached code after an edit to the helper. In the second, the callback calls a helper without a fingerprint through a
-  module, as in `helpers.step(x)`. The digest left out the functions, classes and types that the callback reads as
-  module attributes, except a jitted function with a fingerprint. The registration therefore kept its cached code after
-  `helpers.op` changed from `math.sin` to `math.cos`. It also kept that code after a program assigned to a name of a
-  library that the callback reads directly, as in `math.sin = math.cos`. In the third, the callback calls an
-  `@intrinsic` of your own through a module. The digest left out the intrinsic, and the registration kept its cached
-  code after an edit to the function that the decorator wraps. In the fourth, a jitted callback reads a value without a
-  fingerprint. The digest left out the `locals` and the signatures that the callback was declared with, so two such
-  callbacks that differ only in their `locals` shared one anchor. `digest` now computes the weaker fingerprint for every
-  callback without a full fingerprint, and folds the callback's options and declarations with it. The weaker fingerprint
-  holds each of these values, and it describes a helper without a fingerprint by the helper's code and by what the
-  helper reads. Such a registration gets a new anchor with this release and compiles once more. A value without a
-  fingerprint that is not a function, such as a numba type that a callback reads by a bare name, still gets only the
-  name of its type, and a change of such a value leaves the anchor's name unchanged.
-- A struct method, a `compile_kernel` formula, a derive or a `digest` callback kept its cached code after an edit to a
-  function that it takes from a tuple or an enum member that a module attribute holds, as in `helpers.OPS[0](x)`. This
-  happened if the tuple or the enum had no fingerprint in any form, for example because one of its functions reads a
-  numba type by a bare name. The fingerprint left such data out. It no longer leaves out a tuple or an enum that holds a
-  function. A function that reads such a tuple or enum without a fingerprint has no fingerprint itself. A struct method,
-  a formula or a derive of that shape compiles without a cache, even if it calls the function only inside a
-  `numba.objmode` block. `digest` computes the weaker fingerprint for such a callback, which holds the code of each
-  function in the tuple or the enum member.
-- The fingerprint of a function could depend on which submodules of numba the process had loaded. numba loads
-  `numba.np.linalg` when it first compiles a function, and that module holds NumPy as `np`. numbox looked up every
-  attribute name in a function's code in each module that the function uses, and followed the names `np` and `linalg`
-  from `numba` into that module for a function such as `numba.float64(np.linalg.norm(x))`, which reads neither name on
-  `numba`. A struct method, a `compile_kernel` formula, a derive or a `digest` callback of that shape therefore had one
-  fingerprint in a process that computed it before the first compilation and another in a process that computed it
-  after, and its code was cached once for each fingerprint. From a module of NumPy, numba, numbox or the standard
-  library, numbox now follows a name into another module only if the function uses the name as an attribute name, as
-  `linalg` in `np.linalg`. It no longer follows a name that the function only loads as a global, as `np`.
-- A struct method, a `compile_kernel` formula, a derive or a `digest` callback kept its cached code after a module
-  attribute that it reads changed from one function of `numpy.random` to another, if NumPy compiles both with Cython.
-  `numpy.random.seed`, `numpy.random.default_rng`, `numpy.random.ranf` and `numpy.random.sample` are such functions. A
-  formula that calls `helpers.op(3)` therefore returned the result of an earlier run after `helpers.op` changed from
-  `numpy.random.seed` to `numpy.random.default_rng`. A cached `@proxy` function or `cres` function with such a body ran
-  the code of the earlier run in the same way. The fingerprint left such a function out. It now holds the module and
-  name of the function, as it does for the other functions of NumPy. The alias of a `@proxy` function or of a `cres`
-  function whose body reads such a function, as in `np.random.seed(n)`, changes with this release, and numbox repairs
-  its cached callers as the first entry under Changed describes.
+- The alias of a `@proxy` or `cres` function left out several kinds of value that the function reads. Two functions
+  that had the same source and differed only in such a value shared one alias. A function also kept its alias when such
+  a value changed. A jitted caller of one `@proxy` function could then run the body of another. A `@proxy` or `cres`
+  function compiled with `cache=True` could run the code that numba had cached for another such function, or for itself
+  in an earlier run. An example is `helpers.op(x)` with `helpers.op` bound to `numpy.sin` for one body and to
+  `numpy.cos` for the other. The alias now holds these values. Among them are a builtin function, a ufunc, a numba
+  type, and a function or a class of NumPy, numba, numbox or the standard library, read through a module of your own or
+  by a bare name. Others are the name and the members of an enum class, and the order of the fields of a named tuple.
+  If the function calls a `@guvectorize` function or a `@stencil` function, the alias holds the code of the kernel. If
+  the function calls a jitclass, the alias holds the code of each method. The utils page and the proxy page list what
+  the alias holds and what it leaves out.
+- A jitted caller of a `@proxy` function ran the body of another `@proxy` function with the same source in two more
+  cases. In the first, the two bodies differed only in a class of your own that they read directly on a module, as in
+  `helpers.K`. In the second, the two bodies read two different arrays whose addresses numba compiles. The arrays hold
+  equal values. numbox now compares these classes and arrays if two bodies in one process compute one alias. If the two
+  bodies read different classes or different arrays, numbox registers the second body under a name of its own, with an
+  `AliasCollisionWarning`. The proxy page describes these cases in the sections "If two functions share an alias" and
+  "If numbox warns of an alias collision".
+- A struct method, a `compile_kernel` formula, a derive, a `digest` callback, a `@proxy` function or a `cres` function
+  kept its cached code after five kinds of edit to what it reads. Its fingerprint did not change with them. The first
+  is an edit to the sign or the payload of a NaN. The second is an edit to the memory order or the strides of an array.
+  The third is an edit to an enum member whose `repr` does not hold what numba compiles, as in a member of a class
+  decorated with `enum.global_enum`. The third kind applies only if the class of the member inherits from a number or
+  string type, as an `IntEnum` or a `StrEnum` does. The fourth is a change of a module attribute from one function of
+  `numpy.random` to another, if NumPy compiles both functions with Cython. The fifth is an assignment to a name that
+  the function reads directly on a module of NumPy, numba, numbox or the standard library, as in `math.sin = math.cos`.
+  The fingerprint now changes with each of these edits. The utils page describes the names and the reads for which
+  numbox detects such an assignment.
+- A SQLite aggregate, window or table-valued function kept its cached code after some edits if one of its callbacks had
+  no full fingerprint. A step callback that reads its arguments with `_cast_int_to_void_p` is such a callback. The
+  registration could miss an edit to a helper or to an `@intrinsic` of your own that the callback calls, or a change to
+  a module attribute that the callback reads. `digest` now computes the weaker fingerprint for every callback without a
+  full fingerprint. A registration with such a callback gets a new anchor with this release and compiles once more. The
+  utils page lists what the weaker fingerprint holds and what it leaves out.
 - The time and the memory that numbox needed for the fingerprint of a function doubled with each level of containers
-  that share a container. The fingerprint held the content of a tuple, a list, a set or a dict once for each path to it.
-  Forty tuples, each of which holds the one before it twice, have 2**40 paths to the first, and numbox did not finish
-  the fingerprint of a function that reads the last of them. A struct method, a `compile_kernel` formula, a derive, a
-  `digest` callback, a `@proxy` function and a `cres` function all had the defect. The fingerprint now holds the SHA-256
-  of the content of a container if the content is longer than 72 characters. numbox also no longer computes the content
-  of a container once for each path that leads to it through other containers. numbox still describes a function, an
-  enum class and an enum member again each time that it meets one: a function together with the containers that it
-  reads, and an enum class together with the values of its members. A tuple that holds one function twice, where that
-  function reads the next such tuple, therefore still doubles the time with each level. numbox also still computes the
-  content of some containers once for each path to them when it computes the alias of a `@proxy` function or of a `cres`
-  function. These are the containers from which it reaches an enum class, an enum member or an array whose address numba
-  compiles, directly or through a function in the container. A fingerprint changes with this release if it holds a
-  tuple, a list, a set or a dict whose content is longer than 72 characters. Such a container can be a tuple of
-  constants in the code of the function, the tuple of its default values or a value that it reads by name. The alias of
-  a `@proxy` function or of a `cres` function with such a fingerprint changes, and numbox repairs its cached callers as
-  the first entry under Changed describes. A struct method, a `compile_kernel` formula or a derive with such a
-  fingerprint is compiled once more, and a SQLite aggregate, window or table-valued function whose callback has such a
-  fingerprint gets a new anchor.
-- A cached function kept its code after an edit to an enum member whose `repr` does not hold what numba compiles. A
-  struct method, a `compile_kernel` formula, a derive, a `digest` callback, a `@proxy` function and a `cres` function
-  all had the defect. The fingerprint held a member of an `IntEnum`, an `IntFlag` or a `StrEnum` by its `repr`. It did
-  the same for a member of any other enum class that inherits from a number or string type. A class decorated with
-  `enum.global_enum` writes a member as its module and its name. A class can also define a `__repr__` without the value.
-  An enum class can store a `value` in `__new__` that differs from the number or the string that the member is, and the
-  `repr` then holds only that `value`. The fingerprint now describes such a member as it describes a member of any other
-  enum: by the qualified name of its class, its name and its `value`. It also holds the number or the string that the
-  member is. The fingerprint of a function changes with this release if it held the `repr` of such a member. That is a
-  function with the member in a global, a default argument, a closure variable or a container. It is also a function
-  that reads the member through a module, as in `cfg.HIGH` or `cfg.Level.HIGH`. A function that reads the class in a
-  global and names the member there, as in `Level.HIGH.value`, keeps its fingerprint. The alias of a `@proxy` or `cres`
-  function with a changed fingerprint changes, and numbox repairs its cached callers as the first entry under Changed
-  describes. A struct method, a `compile_kernel` formula or a derive with a changed fingerprint is compiled once more. A
-  SQLite aggregate, window or table-valued function whose callback has a changed fingerprint gets a new anchor.
-- A cached function kept its code after an edit to the sign or the payload of a NaN that it reads. A struct method, a
-  `compile_kernel` formula, a derive, a `digest` callback, a `@proxy` function and a `cres` function all had the defect.
-  numba compiles the bits of a NaN into the code. The fingerprint held a `float` and a `complex` by its `repr`, which
-  writes every NaN as `nan`. A function that read `X = float("nan")` therefore kept its code after an edit to `X =
-  -float("nan")`. The fingerprint now also holds the bits of a `float` or a `complex` with a NaN, unless every NaN in it
-  has the bits of `float("nan")`. `math.nan` and `numpy.nan` have those bits, so the fingerprint of a function that
-  reads one of them does not change. The fingerprint of a function changes with this release if the function reads a NaN
-  with other bits. A computation such as `float("inf") - float("inf")` returns such a NaN on x86-64, where its result
-  has the sign bit set. numbox handles a changed fingerprint as the entry above describes.
-- A cached function kept its code after an edit to the memory order or the strides of an array that it reads. A struct
-  method, a `compile_kernel` formula, a derive, a `digest` callback, a `@proxy` function and a `cres` function all had
-  the defect. numba compiles the strides and the memory order of a global array into the code. The fingerprint held the
-  dtype, the shape and a hash of the values of an array. A function that read `X = np.arange(6.0).reshape(2, 3)`
-  therefore kept its code after an edit to `X = np.asfortranarray(X)`, and `X.strides[0]` returned 24 instead of 8. The
-  fingerprint now also holds the strides of an array, unless they are the strides of a C-ordered array of that shape. A
-  C-ordered array that NumPy creates has those strides, unless it has no elements. The fingerprint of a function that
-  reads an array with those strides does not change. The fingerprint of a function changes with this release if the
-  function reads an array with other strides. A Fortran-ordered array, a transposed array, a slice with a step, a
-  reversed array, a broadcast array and a view with a dimension that NumPy added, such as `v[None, :]` or
-  `np.atleast_2d(v)`, can have other strides. An array without elements can also have other strides. numbox handles a
-  changed fingerprint as the entry on an enum member above describes.
-- A cached `@proxy` function or `cres` function kept its alias and its cache entry after a change to a `@guvectorize`
-  function, a `@stencil` function or a method of a jitclass that it calls. Such a change is an edit to the code of that
-  function in another file, or a new value of a global that it reads, as in `K = math.cos` after `K = math.sin`. A later
-  run could then load the entry and run the code that the earlier run had compiled. The alias now holds the code of such
-  a function and what the code reads, so the function has another alias and another cache entry after the change.
-- Two `@proxy` functions or `cres` functions shared one alias if they differed only in the order of the fields of a
-  named tuple that each reads. An example is a body that reads `CFG.a`, with `CFG` built as `Pair(1.0, 2.0)` from a
-  class with the fields `a b` for one function and `b a` for the other. They also shared one alias if they differed only
-  in the jit options or the `locals` of a `cres` function that each calls. The same held for the identity of a
-  `@vectorize` function whose `reduce` each calls, and for the options of a `@register_jitable` function that each
-  calls. A jitted caller of one then ran the other. With `cache=True`, the second also ran the code that numba had
-  cached for the first, in the same process or in a later one. The alias now holds the names of the fields, what the
-  `cres` function was compiled with, the identity and the options.
-- Two cached `@proxy` functions or `cres` functions of one process shared one cache entry if a global or a module
-  attribute held the only value in which they differed, and the alias leaves that value out. A class of your own is such
-  a value. The second ran the code that numba had compiled for the first. numbox now compiles the second without numba's
-  cache. It also empties the cache index of the function, so a process that creates the two in the other order does not
-  load the entry of one for the other. `explain_cache_key` raises a `ValueError` that names the shared entry for the
-  second.
+  that share a container. The utils page describes the cases in which the time still doubles.
 - A `@proxy` function of a file that one program ran as its main script could run the body that another program had
-  compiled from the same file as an imported module. The two programs compute different aliases for the function, and
-  numba keeps one cache entry for the function's wrapper in both. numba imports the module of an entry that it loads.
-  The program that ran the file as a script therefore also imported it as a module. The import registered the alias that
-  the entry calls, so numbox loaded the entry. The two bodies differ if the function reads a global whose value depends
-  on the name of the module. The key of the wrapper now holds the alias, so each program loads the wrapper that calls
-  its own body.
-- A `@proxy` function or a `cres` function of the main script had another alias in a worker process that
-  `multiprocessing` started with `spawn`, because the worker imports the script as `__mp_main__`. numba keeps one
-  cache entry for a caller of such a function in the program and in its workers. Each process therefore discarded the
-  entry that the other had written, with a `StaleProxyCacheWarning`, and compiled the caller again. numbox now names
-  the module `__main__` in both. It also does so inside the text of the function's signature and of its jit options.
-- The alias of a `@proxy` function or of a `cres` function depended on what the process had compiled before, if the
-  function read an attribute that a module stores at the first access through a module-level `__getattr__`. The module
-  held the attribute in a run that had compiled another function that reads it, and lacked it in a run that loaded that
-  function from the cache. The two runs computed different aliases. numbox then compiled the callers of the function
-  again with a `StaleProxyCacheWarning`, and under `NUMBOX_PROXY_CACHE_STRICT` every run after the first raised
-  `StaleProxyCacheError`.
-- A SQLite aggregate, window or table-valued function kept running the code compiled before a change to a module
-  attribute that one of its callbacks read, if the callback also read a value without a fingerprint. A step callback
-  that reads its arguments with `_cast_int_to_void_p` is such a callback.
-- A cached caller kept calling the function that a global held when the caller's cache entry was written, after a later
-  run bound the global to another function. The global could hold a `@proxy` function, a `cres` function or an
-  `.as_func` in both runs, or one of them in one run and a jitted function in the other. numba compiles the value of a
-  global into the caller and leaves it out of the cache key, so the entry loaded in every run that still created the
-  first function. numbox now caches a caller whose globals hold a numbox function under a key of its own. It records,
-  beside the entry, each numbox function that the caller could reach and the variable that held it. It discards the
-  entry with a `StaleProxyCacheWarning` when a later run finds another function in one of those variables, or a numbox
-  function in another variable.
+  compiled. That program had imported the same file as a module.
+- A `@proxy` or `cres` function of the main script had a different alias in a worker process that `multiprocessing`
+  started with `spawn`, because the worker imports the script as `__mp_main__`. Each process therefore discarded the
+  cache entry that the other had written for a caller of the function, with a `StaleProxyCacheWarning`, and compiled
+  the caller again. numbox now names the module `__main__` in the program and in its workers. The proxy page describes
+  a case in which the alias still differs.
+- The alias of a `@proxy` or `cres` function depended on what the process had compiled before, if the function read an
+  attribute that a module stores at the first access through a module-level `__getattr__`. numbox then issued a
+  `StaleProxyCacheWarning` and compiled the callers of the function again. Under `NUMBOX_PROXY_CACHE_STRICT`, every run
+  after the first raised `StaleProxyCacheError`.
+- A cached caller kept calling the function that a global held when the caller's cache entry was written, although a
+  later run had bound the global to another function. The global could hold a `@proxy` function, a `cres` function or
+  an `.as_func` in both runs. It could also hold one of them in one run and a jitted function in the other. numbox now
+  records, beside the entry, each numbox function that the caller could reach and the variable that held it. numbox
+  discards the entry with a `StaleProxyCacheWarning` when a later run finds a different function in one of those
+  variables, or finds a numbox function in another variable.
 - A process that had not imported numbox ended in a segmentation fault when numba loaded a cache entry that an earlier
-  run had written while a global of the cached function held a numbox function. numbox now writes such an entry under
-  a key that a process without numbox does not compute. An entry that numbox 0.7.10 or earlier wrote keeps its key
-  until numba compiles the function again.
+  run had written while a global of the cached function held a numbox function. numbox now writes such an entry under a
+  key that a process without numbox does not compute. An entry that numbox 0.7.10 or earlier wrote keeps its key until
+  numba compiles the function again.
 - A cache entry that numbox 0.7.9 or earlier wrote for a caller that holds a `cres` function or an `.as_func` as a
   module-level constant kept loading after an upgrade. The caller kept running the body as it was when the entry was
   written. numbox now replaces such an entry in the first run after the upgrade.
@@ -1661,7 +1434,8 @@ No user-facing changes. The release removes a demonstration block that ran only 
 - `numbox.utils.highlevel.prune_type`, which turns the dispatcher type of a jitted function with one signature into a
   first-class function type.
 
-[unreleased]: https://github.com/Goykhman/numbox/compare/0.7.9...HEAD
+[unreleased]: https://github.com/Goykhman/numbox/compare/0.7.10...HEAD
+[0.7.10]: https://github.com/Goykhman/numbox/compare/0.7.9...0.7.10
 [0.7.9]: https://github.com/Goykhman/numbox/compare/0.7.8...0.7.9
 [0.7.8]: https://github.com/Goykhman/numbox/compare/0.7.7...0.7.8
 [0.7.7]: https://github.com/Goykhman/numbox/compare/0.7.6...0.7.7
