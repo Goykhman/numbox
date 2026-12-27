@@ -121,9 +121,10 @@ Cached callers of a binding keep working after a numbox upgrade from one release
 because their cache key holds numbox's version, as :ref:`after you upgrade numbox <cache_key_after_upgrade>` explains.
 numbox repairs each cached caller of a binding whose code the new release changed, at the caller's next run and with one
 warning, as the proxy page says under :ref:`After you upgrade numbox <proxy_after_upgrade>`. The repair also covers a
-caller that holds a binding's ``.as_func`` in a module-level variable, unless numbox 0.7.9 or earlier wrote the
-caller's cache entry. Delete such an entry once, as
-:ref:`holding the function as a module-level constant <proxy_module_level_constant>` explains.
+caller that holds a binding's ``.as_func`` in a module-level variable. An upgrade from numbox 0.7.10 or earlier compiles
+every cached caller of a binding once more. numbox warns once for each cache entry of a caller that is cached under
+numba's key alone, as the proxy page says under :ref:`After an upgrade from, or a downgrade to, numbox 0.7.10 or earlier
+<proxy_after_0_7_10>`.
 
 A few SQLite bindings name symbols that some builds of SQLite lack, such as ``sqlite3_changes64``, which SQLite added in
 version 3.37. Where the symbol is missing, the binding is a stub, and a jitted caller fails to compile, as :ref:`the

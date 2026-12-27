@@ -19,27 +19,24 @@ from numba.core.dispatcher import Dispatcher
 from numba.np.ufunc.dufunc import DUFunc
 
 from numbox.utils.fingerprint import (
-    _FOLD_NAMED_FOR_DIGEST, _Unfingerprintable, _canon_value, _fingerprint_function, _fingerprint_function_best_effort,
+    _Unfingerprintable, _canon_value, _declared_types_best_effort, _fingerprint_function,
+    _fingerprint_function_best_effort,
 )
 
 
 def _fingerprint_or_none(describe, value):
-    """Return the text that ``describe`` gives ``value``, or None if ``value`` has no fingerprint.
+    """Return the text that ``describe`` gives ``value`` with ``fold_named=True``, or None if ``value`` has none.
 
-    ``describe`` is ``_canon_value`` or ``_fingerprint_function``. With ``fold_named``, each of them raises if the
-    function reads, as a module attribute, a function or a type without a fingerprint. The callers that name a struct,
-    a kernel or a derive then compile without a cache. A digest only names code and cannot disable caching. It asks
-    first with ``_FOLD_NAMED_FOR_DIGEST``, under which an ``@intrinsic`` that a module attribute holds is left out
-    instead of raising, and then, if ``describe`` still raises, without ``fold_named``. That call leaves every such
-    attribute out. Its text still holds the data that the function reads as module attributes, which the best-effort
-    fingerprint omits.
+    ``describe`` is ``_canon_value`` or ``_fingerprint_function``. The text is the fingerprint that names the cached
+    code of a struct method, a formula or a derive. Each of the two functions raises for a function that reads a value
+    without a fingerprint, and for a nesting too deep to walk. A struct, a kernel or a derive then compiles without a
+    cache. A digest only names code and cannot disable caching, so :func:`digest` hashes such a function with the
+    weaker fingerprint.
     """
-    for fold_named in (_FOLD_NAMED_FOR_DIGEST, False):
-        try:
-            return describe(value, set(), fold_named)
-        except (_Unfingerprintable, RecursionError):
-            continue
-    return None
+    try:
+        return describe(value, set(), True)
+    except (_Unfingerprintable, RecursionError):
+        return None
 
 
 def digest(subject, fns):
@@ -50,26 +47,43 @@ def digest(subject, fns):
     does not change with the version. A released package holds its version, and the hash folds it. Each entry of ``fns``
     is folded as follows:
 
-    - a dispatcher or a ``@vectorize`` function: the fingerprint of its Python function and the options it compiles
-      under. If the Python function has no fingerprint, the options are folded with the weaker fingerprint below for a
-      dispatcher, and with a cloudpickle of the object for a ``@vectorize`` function;
-    - a Python function: its fingerprint, or the weaker fingerprint if the function reads a value that has none;
+    - a dispatcher or a ``@vectorize`` function: the fingerprint of its Python function, with the options that it
+      compiles under and the types that it was declared with. If the function has no fingerprint, the options and the
+      declared types that have a text are folded with the weaker fingerprint of the Python function, below;
+    - a Python function: its fingerprint, or the weaker fingerprint if the function has none;
     - any other callable, such as a ``functools.partial``, a builtin or a callable object: a cloudpickle of it.
 
-    numbox compiles a struct, a kernel or a derive without a cache when its function calls a helper without a
-    fingerprint through a module, as in ``helpers.step(x)``. A digest only names code. For such a function, the hash
-    therefore folds the fingerprint that the alias of a ``@proxy`` function has. That fingerprint holds the data that
-    the function reads as module attributes, and each dispatcher among them that has a fingerprint. It leaves out
-    every other function, class and type that the function reads as a module attribute. An edit to the helper therefore
-    leaves the hash unchanged. An ``@intrinsic`` of the user's that a module attribute holds is the exception. The hash
-    leaves out only the intrinsic and folds the rest of the function's full fingerprint. An edit to the intrinsic still
-    leaves the hash unchanged.
+    The fingerprint is the one that names the cached code of a struct method, a formula or a derive. A function has
+    none if it reads a value without a fingerprint, whether as a global, a closure value, a default or a module
+    attribute, as in ``helpers.step(x)``. numbox compiles a struct, a kernel or a derive without a cache in that case. A
+    digest only names code, so the hash folds the weaker fingerprint of such a function.
 
-    For a Python function or a dispatcher, the hash is the same in every process. The weaker fingerprint puts the name
-    of a value's type in place of each value without a fingerprint, and it leaves out module attributes, so an edit to
-    such a value or attribute leaves the hash unchanged. An ``@intrinsic`` of the user's gets no such name: the weaker
-    fingerprint walks the function that the decorator wraps in the same way. A cloudpickle can differ in every process,
-    as it does for an object whose class is defined in the script that runs.
+    The weaker fingerprint holds what the fingerprint holds for every value that has one. It describes a function
+    without a fingerprint that the entry calls as it describes the entry: by the function's code and by what the
+    function reads. That holds for a Python function, a jitted function, a ``@vectorize`` function and a ``cres``
+    function, and for each of them in a tuple, a list, a dict or the value of an enum member. It also holds for the
+    kernel of a ``@guvectorize`` or ``@stencil`` function and for the methods of a jitclass. A jitted function keeps its
+    options and each of its declarations that has a text. An ``@intrinsic`` of the user's is described by the function
+    that the decorator wraps. An edit to any of these functions therefore changes the hash.
+
+    Any other value without a fingerprint gets the name of its type, so an edit to such a value leaves the hash
+    unchanged. A numba type that a function reads by a bare name is such a value, and so is an object of a class of the
+    user's own. A set or a frozen set that holds a value without a fingerprint is such a value too, because a set has no
+    order that is the same in every process. A dict that holds a value without a fingerprint is described by its items
+    only if every key has a fingerprint and no two keys have the same one. The weaker fingerprint then takes the items
+    in the order of the fingerprints of their keys. Any other such dict gets the name of its type. A dict whose keys are
+    numba types is such a dict. The hash therefore does not change with an edit to a function that only such a set or
+    such a dict holds. A table of implementations that the definition of an ``@intrinsic`` reads is an example, if it is
+    a set or if its keys are numba types. The weaker fingerprint leaves out a class of the user's own that a function
+    reads as a module attribute, as the fingerprint does.
+
+    Neither function has a name after a program has exchanged two names of a library, as in
+    ``math.sin, math.cos = math.cos, math.sin``. A function that reads one of the two names directly then has no
+    fingerprint, and its weaker fingerprint holds the name of the value's type. The hash therefore differs from the hash
+    before the exchange, and it is the same after any other exchange of two such functions.
+
+    For a Python function, a dispatcher or a ``@vectorize`` function, the hash is the same in every process. A
+    cloudpickle can differ in every process, as it does for an object whose class is defined in the script that runs.
     """
     h = hashlib.sha256()
     h.update(repr(subject).encode("utf-8"))
@@ -92,28 +106,36 @@ def digest(subject, fns):
             if text is not None:
                 h.update(text.encode("utf-8"))
                 continue
-            # The body has no fingerprint. The options are folded separately, so that a change of an option still
-            # changes the digest. The weaker fingerprint below is then computed for a dispatcher's Python function,
-            # and a @vectorize function, which has no py_func, is pickled.
+            # The function has no fingerprint. Its options and the types that it was declared with are folded here, so
+            # that a change of either still changes the digest. The weaker fingerprint below describes its Python
+            # function.
             h.update(repr(sorted((getattr(fn, "targetoptions", None) or {}).items())).encode("utf-8"))
+            h.update(_declared_types_best_effort(fn).encode("utf-8"))
         py = getattr(fn, "py_func", fn)
+        if isinstance(fn, DUFunc) and isinstance(getattr(fn, "__wrapped__", None), FunctionType):
+            # A @vectorize function has no py_func. numba compiles its scalar function, which is hashed below as the
+            # Python function of a dispatcher is. The marker gives the two kinds different digests for one scalar
+            # function.
+            h.update(b"dufunc")
+            py = fn.__wrapped__
         if isinstance(py, FunctionType):
             text = _fingerprint_or_none(_fingerprint_function, py)
             if text is None:
-                # The function reads a value without a fingerprint as a global, a closure value or a default. The
-                # best-effort fingerprint still folds the constants, closure values, defaults and globals that have
-                # one. It sorts the elements of sets, so the result does not depend on PYTHONHASHSEED. It puts the
-                # name of the type in place of each value without a fingerprint, except an @intrinsic of the user's,
-                # whose definition function it walks in the same way, and it omits the module attributes that the
-                # function reads. An edit to such a value, or to such an attribute, therefore leaves the digest
-                # unchanged. A SQLite registration named after the digest then loads the code compiled before the
-                # edit.
-                text = _fingerprint_function_best_effort(py)
+                # The function reads a value without a fingerprint. The weaker fingerprint still folds every constant,
+                # closure value, default, global and module attribute that has one. It walks a function without a
+                # fingerprint that this function calls, and the definition function of an @intrinsic of the user's, as
+                # it walks this function. It walks the values in a tuple, a list or an enum without a fingerprint, and
+                # the items of a dict whose keys it can put in order. Any other value without a fingerprint gets the
+                # name of its type. A set is such a value, because a set has no order that is the same in every process,
+                # so the result does not depend on PYTHONHASHSEED. An edit to a value that gets the name of its type
+                # leaves the digest unchanged, and a SQLite registration named after the digest then loads the code
+                # compiled before the edit. A class of the user's own is left out, as in the full fingerprint.
+                text = _fingerprint_function_best_effort(py, fold_module_attrs=True)
             h.update(text.encode("utf-8"))
             continue
         # A callable without code, such as a functools.partial, a builtin or a callable object, is hashed as a
         # cloudpickle of the object, which holds its bound state. cloudpickle assigns a random uuid4 identifier to a
         # class defined in __main__, so the pickle of such an object, and the digest, differ in every process. Only
-        # these callables, and a @vectorize function without a fingerprint, take that path.
+        # these callables take that path.
         h.update(cloudpickle.dumps(py))
     return h.hexdigest()[:16]

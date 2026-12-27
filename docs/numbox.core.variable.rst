@@ -336,16 +336,22 @@ The digest holds:
 - the values of the globals and module attributes that a formula reads, such as ``SCALE`` or ``settings.SCALE``, and
   the code and values of each function and dispatcher that it calls, by a bare name or through a module as in
   ``helpers.step(y)``, with the exceptions below;
-- the module and name of a function or a class that numba compiles from an implementation of its own, when a module
-  outside the value's own top-level package holds it in an attribute. ``helpers.op(y)`` is an example where
-  ``helpers.op`` holds ``numpy.sin`` or ``numpy.sum``, and so is ``helpers.kind(y)`` where ``helpers.kind`` holds
-  ``numpy.float32``. The built-in functions have such a name, and so have the functions and classes of NumPy, numba,
-  numbox and the standard library. The name of a module that such an attribute holds is included as well, as in
+- the module and name of a function or a class that numba compiles from an implementation of its own, when a formula
+  reads it as a module attribute. ``helpers.op(y)`` is an example where ``helpers.op`` holds ``numpy.sin`` or
+  ``numpy.sum``, and so is ``helpers.kind(y)`` where ``helpers.kind`` holds ``numpy.float32``. The built-in functions
+  have such a name, and so have the functions and classes of NumPy, numba, numbox and the standard library. A value that
+  the formula reads directly on a module of the value's own top-level package adds nothing while that module holds it
+  under the value's own name, as in ``math.sqrt(y)``. Under any other name, it adds the name of the value. ``np.abs(y)``
+  adds ``numpy.absolute``, and ``math.sin(y)`` adds ``math.cos`` after a program has run ``math.sin = math.cos``. A name
+  that the formula's module does not define and that Python finds in ``builtins``, such as ``abs`` in ``abs(y)``,
+  follows the same rule. The name of a module that an attribute holds is included in the same way, as in
   ``helpers.lib.sqrt(y)`` where ``helpers.lib`` holds ``math``. :ref:`numbox.utils.fingerprint <utils_fingerprint>`
   states which values have such a name;
-- the type that a numba type or a NumPy dtype object stands for, when a module outside NumPy, numba, numbox and the
-  standard library holds it in an attribute. ``helpers.kind(y)`` is an example where ``helpers.kind`` holds
-  ``numba.float32``, and so is ``np.empty(3, helpers.dtype)`` where ``helpers.dtype`` holds ``np.dtype("float32")``;
+- the type that a numba type or a NumPy dtype object stands for, when a formula reads it as a module attribute.
+  ``helpers.kind(y)`` is an example where ``helpers.kind`` holds ``numba.float32``, and so is
+  ``np.empty(3, helpers.dtype)`` where ``helpers.dtype`` holds ``np.dtype("float32")``. A type that a module of NumPy,
+  numba, numbox or the standard library holds is included if the formula reads it directly on that module, as in
+  ``numba.float64(y)``;
 - the options of a numba dispatcher or a ``@vectorize`` function that is a formula or that a formula calls, with its
   ``locals`` and the signatures that it was declared with;
 - the jit options that the kernel compiles under, from ``jit_options`` and numbox's defaults, except ``cache``;
@@ -364,8 +370,15 @@ Some edits do not change the digest. After one of them, the cached kernel return
 - an edit to a class of your own that a formula reaches as a module attribute, such as a jitclass in
   ``helpers.Scaler(y)``;
 - an edit to the implementation of an ``@overload``, however the formula reaches the function that it overloads;
-- a new value of a module attribute that the module provides only through a module-level ``__getattr__``
-  (:pep:`562`).
+- a new value of a module attribute that the formula reads only with ``getattr`` or ``hasattr``, as in
+  ``getattr(settings, "SCALE")``;
+- a new value of a module attribute, if the formula passes the module to a function as an argument and that function
+  reads the attribute on its parameter, as ``m.SCALE`` in a function that the formula calls as ``scale(settings, y)``;
+- a new value of a module attribute that the module provides only through a module-level ``__getattr__`` (:pep:`562`),
+  if the formula reads the attribute in another way than directly on the module, as ``m.SCALE`` after ``m = settings``;
+- an assignment to a name of NumPy, numba, numbox or the standard library, as in ``math.sin = math.cos``, if the formula
+  reads the name in another way than directly on the module, as ``m.sin(y)`` in a formula declared as
+  ``def f(y, m=math)``.
 
 A ``@register_jitable`` function and an ``@njit`` dispatcher are in the digest, whether the formula imports them by
 name, as in ``from helpers import step``, or calls them through a module, as in ``helpers.step(y)``. Delete the
@@ -484,7 +497,7 @@ or caching disabled, which also silences the warning.
 If the kernel compiles in every process without a warning
 *********************************************************
 
-numbox disables the kernel's cache without a warning in three cases, and ``NUMBA_DEBUG_CACHE=1`` then prints no line
+numbox disables the kernel's cache without a warning in four cases, and ``NUMBA_DEBUG_CACHE=1`` then prints no line
 for the kernel:
 
 - A formula is a ``@cfunc``. The kernel calls such a function at its address in the process that compiled it, and
@@ -500,6 +513,10 @@ for the kernel:
   prevents caching. numbox also cannot hash a numba type that names an object of the process by its address, such as the
   type of a jitclass instance. A formula that reads such a type through a module attribute prevents caching, and so does
   a formula that calls a dispatcher declared with such a type.
+- A formula reads, directly on a module, a function or a class of NumPy, numba, numbox or the standard library that its
+  own module does not hold under its own name. This is the case after a program has exchanged two names, as in
+  ``math.sin, math.cos = math.cos, math.sin``, for a formula that calls ``math.sin(y)``. numbox has no name for either
+  function then.
 
 One rule covers a built-in function, a NumPy ufunc and a type that a module provides, none of which has a value that
 numbox can hash: calling one through its module allows caching, and calling it by a bare name imported from the module

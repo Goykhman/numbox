@@ -7,6 +7,17 @@ caching enabled: numbox's version, the jit options that numba compiles under, an
 and :func:`explain_cache_key` returns it. numbox installs the part by wrapping numba's cache functions once per
 process, when ``numbox.core`` is first imported.
 
+The part also holds the alias of the body of a ``@proxy`` function and of a ``cres`` function. numba's key leaves out a
+value that a function reads through a module, and the alias holds it. The wrapper that numbox generates around a
+``@proxy`` function calls the body through a name that numba's key leaves out too. The part of the wrapper holds that
+name.
+
+numbox also ends the key of a function with a mark if the function's globals hold a numbox function, which is a
+``@proxy`` function, a ``cres`` function or an ``.as_func``. It does so for every function that numba caches in the
+process. numba's key leaves out the value of a global. Without the mark, an entry that was written while a global held
+a jitted function would load in a run in which the global holds a numbox function. An entry that was written while the
+global held a numbox function would load in a run in which it holds a jitted function.
+
 The wrapper around numba's save also skips a save that fails because the cache directory can be read but not written.
 It does so for every function that numba caches in the process, and it issues a warning for the first such save in a
 process. A wrapper around numba's flush disables the cache of a function whose index ``Dispatcher.recompile`` cannot
@@ -16,6 +27,7 @@ import contextlib
 import functools
 import os
 import re
+import sys
 import threading
 import warnings
 
@@ -254,10 +266,11 @@ def _flags_text(kind, compiler) -> str:
     return f"kind={kind};flags=[{values}];locals=[{types}]"
 
 
-def _key_part(keyed) -> tuple:
-    """Return numbox's part of the key: numbox's version, the flags text and the settings text."""
+def _key_part(keyed, alias=None) -> tuple:
+    """Return numbox's part of the key: numbox's version, the flags text, the settings text and, if given, the alias."""
     kind, compiler = keyed
-    return (numbox.__version__, _flags_text(kind, compiler), _settings_canon())
+    part = (numbox.__version__, _flags_text(kind, compiler), _settings_canon())
+    return part if alias is None else part + (alias,)
 
 
 def explain_cache_key(func) -> dict:
@@ -267,11 +280,16 @@ def explain_cache_key(func) -> dict:
     ``.as_func`` of a ``@proxy`` function. numbox keys the functions that it compiles with caching enabled, and the
     functions decorated with :func:`numbox_njit` or :func:`numbox_cfunc` and ``cache=True``. The result maps
     ``"numbox"`` to numbox's version, ``"flags"`` to the flags as the key holds them, and ``"settings"`` to the text of
-    each keyed setting's value. The flags are those of a call from Python; a jitted caller can compile the function
-    under other options. Two results that differ belong to two different keys.
+    each keyed setting's value. The result also maps ``"alias"`` to the alias of the body of a ``@proxy`` function or
+    of a ``cres`` function, which the key holds as well. For a ``@proxy`` function itself, ``"alias"`` is the name
+    through which the function's wrapper calls the body. It maps ``"holds_numbox_function"`` to ``True`` if the globals
+    of ``func`` hold a numbox function, because the key then ends with a mark. The flags are those of a call from
+    Python; a jitted caller can compile the function under other options. Two results that differ belong to two
+    different keys.
 
     Raises ``ValueError`` if numbox does not key ``func``'s cache, or if numbox compiles ``func`` without an on-disk
-    cache.
+    cache. numbox compiles a ``cres`` function or the body of a ``@proxy`` function without one if another function of
+    the process has the same alias and the same cache entry. The message then names that cause.
     """
     func = getattr(func, "_numbox_dispatcher", func)
     cache = getattr(func, "_cache", None)
@@ -283,9 +301,16 @@ def explain_cache_key(func) -> dict:
                 f"{func!r} is the wrapper of a @proxy function, which numbox compiles in every process without an "
                 "on-disk cache; if its body is cached, pass the function's .as_func to see the key of its body"
             )
+        # numbox.core.proxy.proxy._compile_body sets the mark on a body that it compiles without the cache for this
+        # cause. Such a body was declared with cache=True, so the advice of the general message would be wrong.
+        if getattr(func, "_numbox_shares_cache_entry", False):
+            raise ValueError(
+                f"{func!r} compiles without an on-disk cache: another function of this process has the same alias and "
+                "the same cache entry, and it differs in a value that the alias leaves out"
+            )
         raise ValueError(
-            f"{func!r} has no cache numbox keys: it is cached under numba's key alone, or not cached; decorate it "
-            "with numbox_njit or numbox_cfunc and cache=True"
+            f"{func!r} has no cache numbox keys: it is cached without numbox's part of the key, or not cached; "
+            "decorate it with numbox_njit or numbox_cfunc and cache=True"
         )
     if not cache._enabled:
         raise ValueError(f"{func!r} compiles without an on-disk cache: its cache is disabled")
@@ -293,7 +318,13 @@ def explain_cache_key(func) -> dict:
         flags = _flags_text(*keyed)
     except _Unkeyable as exc:
         raise ValueError(f"{func!r} compiles without an on-disk cache: {exc}") from None
-    return {"numbox": numbox.__version__, "flags": flags, "settings": dict(_current_settings())}
+    part = {"numbox": numbox.__version__, "flags": flags, "settings": dict(_current_settings())}
+    alias = getattr(cache, "_numbox_alias", None)
+    if alias is not None:
+        part["alias"] = alias
+    if _held_aliases(cache._py_func):
+        part["holds_numbox_function"] = True
+    return part
 
 
 # ---- The opt-in ----
@@ -303,12 +334,19 @@ _keying = threading.local()
 
 
 @contextlib.contextmanager
-def _keyed(func):
-    """Mark ``func`` while the context is active, so that numbox keys the cache that numba sets up for it."""
+def _keyed(func, alias=None):
+    """Mark ``func`` while the context is active, so that numbox keys the cache that numba sets up for it.
+
+    ``alias`` is the alias of a ``@proxy`` body or a ``cres`` function, and numbox then adds it to the key. numba's key
+    holds the function's bytecode and closure, and not the values that the function reads through a module. Two
+    functions that differ only in such a value would otherwise share one cache entry, and the second would run the code
+    of the first. For the wrapper of a ``@proxy`` function, ``alias`` is the name through which the wrapper calls its
+    body. numba's key leaves out that name too.
+    """
     stack = getattr(_keying, "funcs", None)
     if stack is None:
         stack = _keying.funcs = []
-    stack.append(func)
+    stack.append((func, alias))
     try:
         yield
     finally:
@@ -320,7 +358,15 @@ def _keys(py_func) -> bool:
     module = getattr(py_func, "__module__", None) or ""
     if module == "numbox" or module.startswith("numbox."):
         return True
-    return any(f is py_func for f in getattr(_keying, "funcs", ()))
+    return any(f is py_func for f, _alias in getattr(_keying, "funcs", ()))
+
+
+def _marked_alias(py_func):
+    """Return the alias that the innermost active :func:`_keyed` mark gives ``py_func``, or ``None``."""
+    for func, alias in reversed(getattr(_keying, "funcs", ())):
+        if func is py_func:
+            return alias
+    return None
 
 
 def numbox_njit(*args, **kwargs):
@@ -398,6 +444,35 @@ def _warn_uncached(cache, exc):
     )
 
 
+def _main_script_name(name):
+    """Return ``name``, the name of a module, with ``__main__`` in place of ``__mp_main__``.
+
+    A worker process that ``multiprocessing`` starts with ``spawn`` imports the program's main script as
+    ``__mp_main__``. numba keeps one cache index for a function of the script in the program and in its workers. The
+    module name that numbox hashes into an alias, puts into a key and writes into the record beside a cache entry is
+    therefore the same in both. That holds for the module that defines a function and for a module that the function
+    reads as a value. It does not hold for a module name inside a text that numba or Python writes, such as numba's
+    text of a type. numbox does not replace the name in such a text, except in the text of the signature and in the
+    text of the jit options, where ``_stable_cfunc_alias`` in ``numbox.core.proxy.proxy`` replaces it.
+    """
+    return "__main__" if type(name) is str and name == "__mp_main__" else name
+
+
+def _module_name(func):
+    """Return the name of the module that defines ``func``, as :func:`_main_script_name` gives it."""
+    return _main_script_name(getattr(func, "__module__", None))
+
+
+# The last element of the key of a function that reaches a numbox function. The element before it is the name of the
+# function's module, as _module_name gives it.
+_HOLDS_ALIASES = "numbox-holds-aliases"
+
+
+def _other_key(key, py_func) -> tuple:
+    """Return the key of ``py_func`` and the signature of ``key`` with the mark, if ``key`` has none, or without it."""
+    return key[:-2] if key[-1] == _HOLDS_ALIASES else key + (_module_name(py_func), _HOLDS_ALIASES)
+
+
 def _wrap_index_key(original):
     @functools.wraps(original)
     def _index_key(self, sig, codegen):
@@ -410,18 +485,83 @@ def _wrap_index_key(original):
         # therefore be saved under a key that does not describe the code.
         key = original(self, sig, codegen)
         keyed = getattr(self, "_numbox_keyed", None)
-        return key if keyed is None else key + (_key_part(keyed),)
+        if keyed is not None:
+            key = key + (_key_part(keyed, getattr(self, "_numbox_alias", None)),)
+        # numba compiles the value of a global into a function and leaves it out of the key. An entry that was written
+        # while a global held a jitted function would therefore load in a run in which the global holds a numbox
+        # function. An entry that was written while it held a numbox function would load in a run in which it holds a
+        # jitted function. The mark keeps the two kinds of entry apart. numba alone never computes a key with the
+        # mark, so a process without numbox does not load an entry that calls a numbox function.
+        #
+        # The name of the function's module precedes the mark. One program can run a file as its main script while
+        # another imports the file as a module. The alias of a numbox function holds the name of its module, so the
+        # two programs compute different aliases for the functions of the file, and the entry that one wrote calls
+        # functions that the other does not create. With the name in the key, each program keeps an entry of its own.
+        if _held_aliases(self._py_func):
+            key = key + (_module_name(self._py_func), _HOLDS_ALIASES)
+        return key
     return _index_key
+
+
+# Each thread has its own stack of the caches whose load or save is running, innermost last. A load can compile a
+# callee, which loads and saves through a cache of its own, so the entries nest.
+_active = threading.local()
+
+
+@contextlib.contextmanager
+def _active_cache(cache, sig, target_context):
+    """Record, while the context is active, that ``cache`` is loading or saving the entry of ``sig``.
+
+    numba passes the cache's implementation object and its cache file only the payload and the key. The check in
+    ``numbox.core.proxy.proxy`` reads this record to learn which function the payload belongs to.
+    """
+    stack = getattr(_active, "caches", None)
+    if stack is None:
+        stack = _active.caches = []
+    stack.append((cache, sig, target_context))
+    try:
+        yield
+    finally:
+        stack.pop()
+
+
+def _held_aliases(py_func) -> tuple | None:
+    """Return where ``py_func``'s compiled code holds each numbox function that it can call by name, or ``None``.
+
+    numba compiles the value of a global into a function and leaves it out of the key. numbox therefore marks the key of
+    a function for which the result is not empty, and ``numbox.core.proxy.proxy`` records the result beside the
+    function's cache entry. Each item of the result names the alias of a numbox function, the variable that holds the
+    function and the function that reads the variable, as ``numbox.utils.fingerprint._reachable_aliases`` describes. The
+    result is ``()`` for a function that reaches no alias.
+
+    The result is ``None`` if numbox neither marks the key nor keeps a record for the function. That holds for a
+    function of numbox itself, because nothing rebinds the globals of such a function. It holds in a process that has
+    not imported ``numbox.utils.fingerprint``, because no alias exists in such a process. It also holds for a function
+    whose walk raises.
+    """
+    module = getattr(py_func, "__module__", None) or ""
+    if not isinstance(py_func, FunctionType) or module == "numbox" or module.startswith("numbox."):
+        return None
+    # numbox.utils.fingerprint imports this module, so this module cannot import it. The modules that create an alias
+    # import it, so a process that has not loaded it holds no alias, and this function then imports nothing.
+    fingerprint = sys.modules.get("numbox.utils.fingerprint")
+    if fingerprint is None:
+        return None
+    try:
+        return fingerprint._reachable_aliases(py_func)
+    except Exception:
+        return None
 
 
 def _wrap_load_overload(original):
     @functools.wraps(original)
     def load_overload(self, sig, target_context):
-        try:
-            return original(self, sig, target_context)
-        except _Unkeyable as exc:
-            _warn_uncached(self, exc)
-            return None
+        with _active_cache(self, sig, target_context):
+            try:
+                return original(self, sig, target_context)
+            except _Unkeyable as exc:
+                _warn_uncached(self, exc)
+                return None
     return load_overload
 
 
@@ -442,7 +582,8 @@ def _wrap_save_overload(original):
     @functools.wraps(original)
     def save_overload(self, sig, data):
         try:
-            original(self, sig, data)
+            with _active_cache(self, sig, None):
+                original(self, sig, data)
         except _Unkeyable as exc:
             _warn_uncached(self, exc)
         except OSError as error:
@@ -481,6 +622,7 @@ def _wrap_enable_caching(original, kind, py_func_of):
         # and the compiler, from which _flags_text reads the options at each lookup and save.
         if _keys(py_func_of(self)):
             self._cache._numbox_keyed = (kind, self._compiler)
+            self._cache._numbox_alias = _marked_alias(py_func_of(self))
     return enable_caching
 
 

@@ -105,6 +105,63 @@ def test_make_structref_method_ns_value_is_not_stale_across_processes(tmp_path):
     assert got == "10.0", f"method served a stale ns value: got {got}, expected 10.0"
 
 
+def test_make_structref_method_is_not_stale_after_a_program_exchanges_two_names_of_a_library(tmp_path):
+    """A ``make_structref`` method that calls ``math.sin(x)`` runs the cosine after a program exchanged the two names.
+
+    The second process runs ``math.sin, math.cos = math.cos, math.sin`` before it builds the struct. numba compiles the
+    function that a name holds into the method, so the method must return the cosine of 0.5. Neither function has a
+    name after the exchange, so the method has no fingerprint and compiles without a cache. If the fingerprint left
+    the function out, the second process would load the code of the first: 0.479426 instead of 0.877583. Each process
+    compiles a function before the exchange, because numba registers its own implementation of ``math.sin`` when it
+    first compiles one. The type class is in an imported module, because numba does not load a cached struct whose
+    type class the running script defines.
+    """
+    (tmp_path / "exchange_struct_types.py").write_text(textwrap.dedent('''
+        from numba.core.types import StructRef
+        from numba.experimental.structref import register
+
+
+        @register
+        class ExchangeStructTypeClass(StructRef):
+            pass
+    '''), encoding="utf-8")
+    probe = tmp_path / "exchange_probe.py"
+    probe.write_text(textwrap.dedent('''
+        import math
+        import os
+
+        from numba import njit
+
+        from exchange_struct_types import ExchangeStructTypeClass
+        from numbox.utils.highlevel import make_structref
+
+        njit(lambda v: math.sqrt(v))(1.0)
+        if os.environ["EXCHANGE"] == "yes":
+            math.sin, math.cos = math.cos, math.sin
+
+
+        def calc(self, x):
+            return math.sin(x) + self.k
+
+
+        make = make_structref(
+            "ExchangeStruct", ("k",), ExchangeStructTypeClass, struct_methods={"calc": calc}, ns={"math": math},
+        )
+        print(round(make(0.0).calc(0.5), 6))
+    '''), encoding="utf-8")
+
+    env = dict(os.environ)
+    env["NUMBA_CACHE_DIR"] = str(tmp_path / "nbcache")
+    env["PYTHONPATH"] = os.pathsep.join([str(tmp_path)] + sys.path)
+
+    env["EXCHANGE"] = "no"
+    assert _run_probe(probe, env) == "0.479426"  # The first process fills the empty cache.
+    assert _run_probe(probe, env) == "0.479426"
+    env["EXCHANGE"] = "yes"
+    got = _run_probe(probe, env)  # The second program shares the cache and exchanges the names.
+    assert got == "0.877583", f"the method ran the code of the other function: got {got}, expected 0.877583"
+
+
 def test_make_structref_method_ns_module_attribute_is_not_stale_across_processes(tmp_path):
     """A ``make_structref`` method that calls a function through an ``ns`` module compiles again after an edit to it.
 
