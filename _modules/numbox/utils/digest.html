@@ -1,0 +1,246 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../../../">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>numbox.utils.digest &mdash; numbox  documentation</title>
+      <link rel="stylesheet" type="text/css" href="../../../_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="../../../_static/css/theme.css?v=9edc463e" />
+
+  
+    <link rel="canonical" href="https://goykhman.github.io/numbox/_modules/numbox/utils/digest.html" />
+      <script src="../../../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../../../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../../../_static/documentation_options.js?v=5929fcd5"></script>
+      <script src="../../../_static/doctools.js?v=9bcbadda"></script>
+      <script src="../../../_static/sphinx_highlight.js?v=dc90522c"></script>
+    <script src="../../../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../../../genindex.html" />
+    <link rel="search" title="Search" href="../../../search.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../../../index.html" class="icon icon-home">
+            numbox
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../../../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <p class="caption" role="heading"><span class="caption-text">Contents:</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../../../modules.html">numbox</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../../../index.html">numbox</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../../../index.html" class="icon icon-home" aria-label="Home"></a></li>
+          <li class="breadcrumb-item"><a href="../../index.html">Module code</a></li>
+      <li class="breadcrumb-item active">numbox.utils.digest</li>
+      <li class="wy-breadcrumbs-aside">
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <h1>Source code for numbox.utils.digest</h1><div class="highlight"><pre>
+<span></span><span class="sd">"""A short hash that names generated code after the subject it serves and the user functions it calls.</span>
+
+<span class="sd">:func:`digest` hashes the ``repr`` of a subject, such as a type, with the fingerprints of a list of functions. It also</span>
+<span class="sd">folds numbox's default jit options and the versions of numba and numbox. Two functions with the same source but</span>
+<span class="sd">different closure values or globals have different hashes, whereas a hash of the bare code object would be the same for</span>
+<span class="sd">both. numbox names the anchors of the SQLite aggregate, window and table-valued functions with the hash. Any cache that</span>
+<span class="sd">combines a type or an identifier with user callbacks can use it the same way.</span>
+<span class="sd">"""</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">hashlib</span>
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">types</span><span class="w"> </span><span class="kn">import</span> <span class="n">FunctionType</span>
+
+<span class="kn">import</span><span class="w"> </span><span class="nn">numba</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">numba.core.serialize</span><span class="w"> </span><span class="kn">import</span> <span class="n">cloudpickle</span>
+
+<span class="kn">import</span><span class="w"> </span><span class="nn">numbox</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">numbox.core.configurations</span><span class="w"> </span><span class="kn">import</span> <span class="n">jit_options</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">numba.core.dispatcher</span><span class="w"> </span><span class="kn">import</span> <span class="n">Dispatcher</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">numba.np.ufunc.dufunc</span><span class="w"> </span><span class="kn">import</span> <span class="n">DUFunc</span>
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">numbox.utils.fingerprint</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
+    <span class="n">_Unfingerprintable</span><span class="p">,</span> <span class="n">_canon_value</span><span class="p">,</span> <span class="n">_declared_types_best_effort</span><span class="p">,</span> <span class="n">_fingerprint_function</span><span class="p">,</span>
+    <span class="n">_fingerprint_function_best_effort</span><span class="p">,</span>
+<span class="p">)</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_fingerprint_or_none</span><span class="p">(</span><span class="n">describe</span><span class="p">,</span> <span class="n">value</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""Return the text that ``describe`` gives ``value`` with ``fold_named=True``, or None if ``value`` has none.</span>
+
+<span class="sd">    ``describe`` is ``_canon_value`` or ``_fingerprint_function``. The text is the fingerprint that names the cached</span>
+<span class="sd">    code of a struct method, a formula or a derive. Each of the two functions raises for a function that reads a value</span>
+<span class="sd">    without a fingerprint, and for a nesting too deep to walk. A struct, a kernel or a derive then compiles without a</span>
+<span class="sd">    cache. A digest only names code and cannot disable caching, so :func:`digest` hashes such a function with the</span>
+<span class="sd">    weaker fingerprint.</span>
+<span class="sd">    """</span>
+    <span class="k">try</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">describe</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="nb">set</span><span class="p">(),</span> <span class="kc">True</span><span class="p">)</span>
+    <span class="k">except</span> <span class="p">(</span><span class="n">_Unfingerprintable</span><span class="p">,</span> <span class="ne">RecursionError</span><span class="p">):</span>
+        <span class="k">return</span> <span class="kc">None</span>
+
+
+<div class="viewcode-block" id="digest">
+<a class="viewcode-back" href="../../../numbox.utils.html#numbox.utils.digest.digest">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">digest</span><span class="p">(</span><span class="n">subject</span><span class="p">,</span> <span class="n">fns</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""Return a hash of 16 hexadecimal digits that changes when ``subject`` or one of the functions ``fns`` changes.</span>
+
+<span class="sd">    The hash covers ``repr(subject)``, numba's version, numbox's version, numbox's default jit options and each entry</span>
+<span class="sd">    of ``fns``. numbox's version is the empty string in a checkout or an editable install, so in those cases the hash</span>
+<span class="sd">    does not change with the version. A released package holds its version, and the hash folds it. Each entry of ``fns``</span>
+<span class="sd">    is folded as follows:</span>
+
+<span class="sd">    - a dispatcher or a ``@vectorize`` function: the fingerprint of its Python function, with the options that it</span>
+<span class="sd">      compiles under and the types that it was declared with. If the function has no fingerprint, the options and the</span>
+<span class="sd">      declared types that have a text are folded with the weaker fingerprint of the Python function, below;</span>
+<span class="sd">    - a Python function: its fingerprint, or the weaker fingerprint if the function has none;</span>
+<span class="sd">    - any other callable, such as a ``functools.partial``, a builtin or a callable object: a cloudpickle of it.</span>
+
+<span class="sd">    The fingerprint is the one that names the cached code of a struct method, a formula or a derive. A function has</span>
+<span class="sd">    none if it reads a value without a fingerprint, whether as a global, a closure value, a default or a module</span>
+<span class="sd">    attribute, as in ``helpers.step(x)``. numbox compiles a struct, a kernel or a derive without a cache in that case. A</span>
+<span class="sd">    digest only names code, so the hash folds the weaker fingerprint of such a function.</span>
+
+<span class="sd">    The weaker fingerprint holds what the fingerprint holds for every value that has one. It describes a function</span>
+<span class="sd">    without a fingerprint that the entry calls as it describes the entry: by the function's code and by what the</span>
+<span class="sd">    function reads. That holds for a Python function, a jitted function, a ``@vectorize`` function and a ``cres``</span>
+<span class="sd">    function, and for each of them in a tuple, a list, a dict or the value of an enum member. It also holds for the</span>
+<span class="sd">    kernel of a ``@guvectorize`` or ``@stencil`` function and for the methods of a jitclass. A jitted function keeps its</span>
+<span class="sd">    options and each of its declarations that has a text. An ``@intrinsic`` of the user's is described by the function</span>
+<span class="sd">    that the decorator wraps. An edit to any of these functions therefore changes the hash.</span>
+
+<span class="sd">    Any other value without a fingerprint gets the name of its type, so an edit to such a value leaves the hash</span>
+<span class="sd">    unchanged. A numba type that a function reads by a bare name is such a value, and so is an object of a class of the</span>
+<span class="sd">    user's own. A set or a frozen set that holds a value without a fingerprint is such a value too, because a set has no</span>
+<span class="sd">    order that is the same in every process. A dict that holds a value without a fingerprint is described by its items</span>
+<span class="sd">    only if every key has a fingerprint and no two keys have the same one. The weaker fingerprint then takes the items</span>
+<span class="sd">    in the order of the fingerprints of their keys. Any other such dict gets the name of its type. A dict whose keys are</span>
+<span class="sd">    numba types is such a dict. The hash therefore does not change with an edit to a function that only such a set or</span>
+<span class="sd">    such a dict holds. A table of implementations that the definition of an ``@intrinsic`` reads is an example, if it is</span>
+<span class="sd">    a set or if its keys are numba types. The weaker fingerprint leaves out a class of the user's own that a function</span>
+<span class="sd">    reads as a module attribute, as the fingerprint does.</span>
+
+<span class="sd">    Neither function has a name after a program has exchanged two names of a library, as in</span>
+<span class="sd">    ``math.sin, math.cos = math.cos, math.sin``. A function that reads one of the two names directly then has no</span>
+<span class="sd">    fingerprint, and its weaker fingerprint holds the name of the value's type. The hash therefore differs from the hash</span>
+<span class="sd">    before the exchange, and it is the same after any other exchange of two such functions.</span>
+
+<span class="sd">    For a Python function, a dispatcher or a ``@vectorize`` function, the hash is the same in every process. A</span>
+<span class="sd">    cloudpickle can differ in every process, as it does for an object whose class is defined in the script that runs.</span>
+<span class="sd">    """</span>
+    <span class="n">h</span> <span class="o">=</span> <span class="n">hashlib</span><span class="o">.</span><span class="n">sha256</span><span class="p">()</span>
+    <span class="n">h</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="nb">repr</span><span class="p">(</span><span class="n">subject</span><span class="p">)</span><span class="o">.</span><span class="n">encode</span><span class="p">(</span><span class="s2">"utf-8"</span><span class="p">))</span>
+    <span class="n">h</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="n">numba</span><span class="o">.</span><span class="n">__version__</span><span class="o">.</span><span class="n">encode</span><span class="p">(</span><span class="s2">"utf-8"</span><span class="p">))</span>
+    <span class="c1"># numbox.__version__ is "" in a checkout and in an editable install, because the packaging takes the version from</span>
+    <span class="c1"># this attribute and the repository leaves it empty. The release workflow writes the version into</span>
+    <span class="c1"># numbox/__init__.py before it builds the package, so a released package folds its version here.</span>
+    <span class="n">h</span><span class="o">.</span><span class="n">update</span><span class="p">((</span><span class="n">numbox</span><span class="o">.</span><span class="n">__version__</span> <span class="ow">or</span> <span class="s2">""</span><span class="p">)</span><span class="o">.</span><span class="n">encode</span><span class="p">(</span><span class="s2">"utf-8"</span><span class="p">))</span>
+    <span class="c1"># A change of numbox's default jit options, such as NUMBOX_JIT_OPTIONS turning the cache off, changes the digest</span>
+    <span class="c1"># and so the name of the anchor. numba's own cache key leaves out the jit options; numbox adds them to the key of</span>
+    <span class="c1"># the code it keys (numbox.core.cache_key).</span>
+    <span class="n">h</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="nb">repr</span><span class="p">(</span><span class="nb">sorted</span><span class="p">(</span><span class="n">jit_options</span><span class="o">.</span><span class="n">items</span><span class="p">()))</span><span class="o">.</span><span class="n">encode</span><span class="p">(</span><span class="s2">"utf-8"</span><span class="p">))</span>
+    <span class="k">for</span> <span class="n">fn</span> <span class="ow">in</span> <span class="n">fns</span><span class="p">:</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">fn</span><span class="p">,</span> <span class="p">(</span><span class="n">Dispatcher</span><span class="p">,</span> <span class="n">DUFunc</span><span class="p">)):</span>
+            <span class="c1"># _canon_value folds the fingerprint of the Python function with the options that the function compiles</span>
+            <span class="c1"># under; for a @proxy function it folds the alias, which covers both. The Python function alone would give</span>
+            <span class="c1"># one hash for two dispatchers of one body compiled with different options, such as nogil, fastmath,</span>
+            <span class="c1"># error_model or boundscheck.</span>
+            <span class="n">text</span> <span class="o">=</span> <span class="n">_fingerprint_or_none</span><span class="p">(</span><span class="n">_canon_value</span><span class="p">,</span> <span class="n">fn</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">text</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="n">h</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="n">text</span><span class="o">.</span><span class="n">encode</span><span class="p">(</span><span class="s2">"utf-8"</span><span class="p">))</span>
+                <span class="k">continue</span>
+            <span class="c1"># The function has no fingerprint. Its options and the types that it was declared with are folded here, so</span>
+            <span class="c1"># that a change of either still changes the digest. The weaker fingerprint below describes its Python</span>
+            <span class="c1"># function.</span>
+            <span class="n">h</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="nb">repr</span><span class="p">(</span><span class="nb">sorted</span><span class="p">((</span><span class="nb">getattr</span><span class="p">(</span><span class="n">fn</span><span class="p">,</span> <span class="s2">"targetoptions"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span> <span class="ow">or</span> <span class="p">{})</span><span class="o">.</span><span class="n">items</span><span class="p">()))</span><span class="o">.</span><span class="n">encode</span><span class="p">(</span><span class="s2">"utf-8"</span><span class="p">))</span>
+            <span class="n">h</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="n">_declared_types_best_effort</span><span class="p">(</span><span class="n">fn</span><span class="p">)</span><span class="o">.</span><span class="n">encode</span><span class="p">(</span><span class="s2">"utf-8"</span><span class="p">))</span>
+        <span class="n">py</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">fn</span><span class="p">,</span> <span class="s2">"py_func"</span><span class="p">,</span> <span class="n">fn</span><span class="p">)</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">fn</span><span class="p">,</span> <span class="n">DUFunc</span><span class="p">)</span> <span class="ow">and</span> <span class="nb">isinstance</span><span class="p">(</span><span class="nb">getattr</span><span class="p">(</span><span class="n">fn</span><span class="p">,</span> <span class="s2">"__wrapped__"</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span> <span class="n">FunctionType</span><span class="p">):</span>
+            <span class="c1"># A @vectorize function has no py_func. numba compiles its scalar function, which is hashed below as the</span>
+            <span class="c1"># Python function of a dispatcher is. The marker gives the two kinds different digests for one scalar</span>
+            <span class="c1"># function.</span>
+            <span class="n">h</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="sa">b</span><span class="s2">"dufunc"</span><span class="p">)</span>
+            <span class="n">py</span> <span class="o">=</span> <span class="n">fn</span><span class="o">.</span><span class="n">__wrapped__</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">py</span><span class="p">,</span> <span class="n">FunctionType</span><span class="p">):</span>
+            <span class="n">text</span> <span class="o">=</span> <span class="n">_fingerprint_or_none</span><span class="p">(</span><span class="n">_fingerprint_function</span><span class="p">,</span> <span class="n">py</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">text</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="c1"># The function reads a value without a fingerprint. The weaker fingerprint still folds every constant,</span>
+                <span class="c1"># closure value, default, global and module attribute that has one. It walks a function without a</span>
+                <span class="c1"># fingerprint that this function calls, and the definition function of an @intrinsic of the user's, as</span>
+                <span class="c1"># it walks this function. It walks the values in a tuple, a list or an enum without a fingerprint, and</span>
+                <span class="c1"># the items of a dict whose keys it can put in order. Any other value without a fingerprint gets the</span>
+                <span class="c1"># name of its type. A set is such a value, because a set has no order that is the same in every process,</span>
+                <span class="c1"># so the result does not depend on PYTHONHASHSEED. An edit to a value that gets the name of its type</span>
+                <span class="c1"># leaves the digest unchanged, and a SQLite registration named after the digest then loads the code</span>
+                <span class="c1"># compiled before the edit. A class of the user's own is left out, as in the full fingerprint.</span>
+                <span class="n">text</span> <span class="o">=</span> <span class="n">_fingerprint_function_best_effort</span><span class="p">(</span><span class="n">py</span><span class="p">,</span> <span class="n">fold_module_attrs</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+            <span class="n">h</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="n">text</span><span class="o">.</span><span class="n">encode</span><span class="p">(</span><span class="s2">"utf-8"</span><span class="p">))</span>
+            <span class="k">continue</span>
+        <span class="c1"># A callable without code, such as a functools.partial, a builtin or a callable object, is hashed as a</span>
+        <span class="c1"># cloudpickle of the object, which holds its bound state. cloudpickle assigns a random uuid4 identifier to a</span>
+        <span class="c1"># class defined in __main__, so the pickle of such an object, and the digest, differ in every process. Only</span>
+        <span class="c1"># these callables take that path.</span>
+        <span class="n">h</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="n">cloudpickle</span><span class="o">.</span><span class="n">dumps</span><span class="p">(</span><span class="n">py</span><span class="p">))</span>
+    <span class="k">return</span> <span class="n">h</span><span class="o">.</span><span class="n">hexdigest</span><span class="p">()[:</span><span class="mi">16</span><span class="p">]</span></div>
+
+</pre></div>
+
+           </div>
+          </div>
+          <footer>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2026, NumbOx GitHub Repository Contributors.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>
